@@ -1,6 +1,7 @@
 import { mintStatelessSessionId } from "../auth/oauth.js";
 import { BOARD_HTML, BOARD_MIME_TYPE, BOARD_RESOURCE_URI } from "../ui/board.js";
 import type { AuthContext, Env } from "../types.js";
+import { subscribeMcpEvents, unsubscribeMcpEvents } from "./events.js";
 import { executeTool, getToolDefinitions } from "./tools.js";
 
 const MCP_2026_VERSION = "2026-07-28";
@@ -155,6 +156,28 @@ export async function handleMcpRequest(
             ],
           },
         }),
+        { status: 200, headers },
+      );
+    }
+
+    case "events/subscribe": {
+      const params = (body.params as { callback_url?: string; event_types?: string[]; project?: string } | undefined) ?? {};
+      const res = await subscribeMcpEvents(env, auth.agent.id, {
+        callback_url: String(params.callback_url ?? ""),
+        event_types: Array.isArray(params.event_types) ? params.event_types : undefined,
+        project: typeof params.project === "string" ? params.project : null,
+      });
+      if (!res.ok) {
+        return jsonRpcError(rpcId, -32015, res.error.message, 400);
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: res.value }), { status: 200, headers });
+    }
+
+    case "events/unsubscribe": {
+      const subId = String((body.params as { subscription_id?: string } | undefined)?.subscription_id ?? "");
+      const removed = await unsubscribeMcpEvents(env.MAILROOM_DB, auth.agent.id, subId);
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { subscription_id: subId, unsubscribed: removed } }),
         { status: 200, headers },
       );
     }

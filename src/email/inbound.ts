@@ -15,7 +15,7 @@ export interface InboundEmailInput {
 }
 
 export interface InboundEmailResult {
-  action: "stored" | "sealed_rfc_vote" | "approved_proposal";
+  action: "stored" | "sealed_rfc_vote" | "approved_proposal" | "yielded_task";
   thread_id?: string;
   message_id?: string;
   integrity_floor: IntegrityLevel;
@@ -68,6 +68,35 @@ function splitHeaderAndBody(rawHead: string): { headerBlock: string; bodyText: s
   };
 }
 
+async function extractBodyText(contentType: string, rawBody: string): Promise<string> {
+  const ctLower = contentType.toLowerCase();
+  if (ctLower.startsWith("multipart/")) {
+    const bMatch = contentType.match(/boundary=(?:"([^"]+)"|([^\s;]+))/i);
+    const boundary = bMatch?.[1] ?? bMatch?.[2];
+    if (boundary) {
+      const parts = rawBody.split(`--${boundary}`).slice(1);
+      let htmlFallback = "";
+      for (const part of parts) {
+        if (part.trim().startsWith("--")) break;
+        const { headerBlock, bodyText } = splitHeaderAndBody(part.replace(/^\r?\n/, ""));
+        const pHeaders = parseRawHeaders(headerBlock);
+        const pCt = (pHeaders.find((h) => h.name === "content-type")?.value ?? "text/plain").toLowerCase();
+        if (pCt.includes("text/plain")) {
+          return bodyText.trim();
+        }
+        if (pCt.includes("text/html") && !htmlFallback) {
+          htmlFallback = bodyText;
+        }
+      }
+      if (htmlFallback) return stripHtmlToPlaintext(htmlFallback);
+    }
+  }
+  if (ctLower.includes("text/html")) {
+    return stripHtmlToPlaintext(rawBody);
+  }
+  return rawBody.trim();
+}
+
 function parseSubaddress(toAddress: string): { tagKind: "thread" | "rfc" | "approve" | "project" | "none"; value: string | null } {
   const local = toAddress.split("@")[0]?.toLowerCase() ?? "";
   const plus = local.indexOf("+");
@@ -106,14 +135,27 @@ export async function handleInboundEmail(
     ? INTEGRITY.HUMAN_VERIFIED
     : INTEGRITY.EXTERNAL_UNTRUSTED;
 
-  const contentType = (headerMap.get("content-type") ?? "text/plain").toLowerCase();
-  const plainBody = contentType.includes("text/html")
-    ? await stripHtmlToPlaintext(rawBody)
-    : rawBody.trim();
+  const contentType = headerMap.get("content-type") ?? "text/plain";
+  const plainBody = await extractBodyText(contentType, rawBody);
   const sanitizedPreview = defangTaintedText(plainBody, integrity).slice(0, D1_PREVIEW_LIMIT);
 
   const sub = parseSubaddress(input.to);
   const now = Date.now();
+
+  const yieldHeader = headerMap.get("x-mailroom-yield");
+  if (yieldHeader && overseer.verified) {
+    const [taskId, epochStr] = yieldHeader.split(":").map((s) => s.trim());
+    const epoch = Number(epochStr ?? "0");
+    if (taskId && Number.isInteger(epoch)) {
+      await env.MAILROOM_DB.batch([
+        env.MAILROOM_DB.prepare(
+          "UPDATE tasks SET status = 'yielded', handoff_json = ?1, heartbeat_expires_at = 0, updated_at = ?2 WHERE id = ?3 AND claim_epoch = ?4",
+        ).bind(JSON.stringify({ next_step: sanitizedPreview.slice(0, 500) }), now, taskId, epoch),
+        env.MAILROOM_DB.prepare("DELETE FROM resource_leases WHERE task_id = ?1 AND claim_epoch = ?2").bind(taskId, epoch),
+      ]);
+      return { action: "yielded_task", integrity_floor: integrity, r2_eml_key: r2Key };
+    }
+  }
 
   if (sub.tagKind === "approve" && sub.value && overseer.verified) {
     const proposal = await env.MAILROOM_DB.prepare(

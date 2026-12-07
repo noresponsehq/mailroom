@@ -7,23 +7,30 @@ import {
   protectedResourceMetadata,
   unauthorizedResponse,
 } from "./auth/oauth.js";
+import { evaluatePrCoordination } from "./coordination/github-checks.js";
 import { checkPathConflicts } from "./coordination/leases.js";
 import { resolveExpiredRfcs } from "./coordination/rfc.js";
 import { mintExecutionReceipt, reapExpiredTasksAndLeases } from "./coordination/tasks.js";
+import { ingestEmailServiceEvent, isRecipientSuppressed, type CloudflareEmailEvent } from "./email/events.js";
 import { handleInboundEmail } from "./email/inbound.js";
 import { buildMirrorEnvelope, formatAngleId, verifyDownloadSignature } from "./email/threading.js";
 import { buildAppleMobileConfig, handleJmapRequest, jmapSessionDocument } from "./jmap/jmap.js";
+import { fanoutMcpEvent } from "./mcp/events.js";
 import { handleMcpRequest } from "./mcp/server.js";
 import { hmacVerifyHex } from "./security/crypto.js";
 import { dispatchAgentWake, triggerP0Fallbacks } from "./wake/dispatcher.js";
-import type {
-  AgentRecord,
-  AttachmentRecord,
-  Env,
-  MessageRecord,
-  QueuePointerPayload,
-  ThreadRecord,
+import {
+  INTEGRITY,
+  type AgentRecord,
+  type AttachmentRecord,
+  type Env,
+  type MessageRecord,
+  type QueuePointerPayload,
+  type ThreadRecord,
 } from "./types.js";
+
+const MAX_INLINE_ATTACH_BYTES = 15 * 1024 * 1024;
+const MAX_INLINE_ATTACH_COUNT = 32;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -131,6 +138,15 @@ export default {
       return Response.json({ ok: conflicts.length === 0, conflicts }, { status: conflicts.length === 0 ? 200 : 409 });
     }
 
+    if (request.method === "POST" && pathname === "/webhooks/email-events") {
+      const event = (await request.json().catch(() => null)) as CloudflareEmailEvent | null;
+      if (!event?.eventId || !event?.eventType) {
+        return Response.json({ error: "eventId and eventType required" }, { status: 400 });
+      }
+      const result = await ingestEmailServiceEvent(env, event);
+      return Response.json({ ok: true, ...result });
+    }
+
     if (request.method === "POST" && pathname === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
     }
@@ -170,6 +186,8 @@ export default {
 
 async function processMirrorJob(env: Env, messageId: string, threadId: string): Promise<void> {
   if (!env.EMAIL) return;
+  if (await isRecipientSuppressed(env.MAILROOM_DB, env.MAILROOM_OWNER_EMAIL)) return;
+
   const [msg, thread] = await Promise.all([
     env.MAILROOM_DB.prepare("SELECT * FROM messages WHERE id = ?1").bind(messageId).first<MessageRecord>(),
     env.MAILROOM_DB.prepare("SELECT * FROM threads WHERE id = ?1").bind(threadId).first<ThreadRecord>(),
@@ -208,7 +226,31 @@ async function processMirrorJob(env: Env, messageId: string, threadId: string): 
     approvalNonce: proposal?.approval_nonce,
   });
 
-  const sent = await env.EMAIL.send(envelope);
+  const inlineAttachments: Array<{ filename: string; content: string; type: string; disposition: "attachment" }> = [];
+  let totalBytes = 0;
+  for (const att of attachments.slice(0, MAX_INLINE_ATTACH_COUNT)) {
+    if (att.size_bytes <= MAX_INLINE_ATTACH_BYTES && totalBytes + att.size_bytes <= MAX_INLINE_ATTACH_BYTES) {
+      const obj = await env.MAILROOM_BLOBS.get(att.r2_key);
+      if (obj) {
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        let binary = "";
+        for (const b of bytes) binary += String.fromCharCode(b);
+        inlineAttachments.push({
+          filename: att.filename,
+          content: btoa(binary),
+          type: att.content_type,
+          disposition: "attachment",
+        });
+        totalBytes += att.size_bytes;
+      }
+    }
+  }
+
+  const sent = await env.EMAIL.send({
+    ...envelope,
+    ...(inlineAttachments.length > 0 ? { attachments: inlineAttachments } : {}),
+  });
+
   if (sent && sent.messageId) {
     const cfMsgId = formatAngleId(sent.messageId);
     const refs: string[] = JSON.parse(thread.references_json || "[]");
@@ -221,6 +263,16 @@ async function processMirrorJob(env: Env, messageId: string, threadId: string): 
         thread.id,
       ),
     ]);
+  }
+
+  if (msg.integrity_floor >= INTEGRITY.INTERNAL_CLEAN) {
+    await fanoutMcpEvent(env, {
+      type: "mailroom.message.received",
+      project: msg.project,
+      thread_id: msg.thread_id,
+      message_id: msg.id,
+      summary: msg.body_preview.slice(0, 200),
+    });
   }
 }
 
@@ -266,6 +318,24 @@ async function handleGitHubWebhook(request: Request, env: Env): Promise<Response
       });
       return Response.json({ ok: true, receipt_id: receipt.id, exit_code: receipt.exit_code });
     }
+  }
+
+  if (event === "pull_request") {
+    const pr = (body.pull_request ?? {}) as Record<string, unknown>;
+    const repo = (body.repository ?? {}) as Record<string, unknown>;
+    const project = String(repo.name ?? "general").toLowerCase();
+    const changedFiles = Array.isArray(body.changed_files)
+      ? (body.changed_files as string[])
+      : Array.isArray(pr.changed_files_list)
+        ? (pr.changed_files_list as string[])
+        : [];
+    const check = await evaluatePrCoordination(env, {
+      project,
+      pr_title: String(pr.title ?? ""),
+      pr_body: String(pr.body ?? ""),
+      changed_files: changedFiles,
+    });
+    return Response.json({ ok: check.conclusion === "success", check }, { status: check.conclusion === "success" ? 200 : 409 });
   }
 
   return Response.json({ ok: true, ignored: true });
