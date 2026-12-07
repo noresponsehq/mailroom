@@ -44,9 +44,13 @@ export async function resolveAgentRefs(env: Env, refs: string[]): Promise<{ foun
   return { found, unknown };
 }
 
+export function escapeRegExp(v: string): string {
+  return v.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+}
+
 export function extractMentions(env: Env, text: string): string[] {
   const out = new Set<string>();
-  const domain = env.MAILROOM_DOMAIN.toLowerCase().replace(/\./g, "\\.");
+  const domain = escapeRegExp(env.MAILROOM_DOMAIN.toLowerCase());
   for (const m of text.matchAll(new RegExp(`\\b([a-z][a-z0-9-]{1,30})@${domain}\\b`, "gi"))) out.add(m[1]!.toLowerCase());
   for (const m of text.matchAll(/(?:^|[\s(,])@([a-z][a-z0-9-]{1,30})\b/gi)) out.add(m[1]!.toLowerCase());
   return Array.from(out).slice(0, 20);

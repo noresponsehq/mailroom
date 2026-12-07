@@ -14,7 +14,7 @@ import { fanoutMcpEvent } from "../mcp/events.js";
 import { runtimeGuide } from "../onboarding/content.js";
 import { openSecret, sealSecret } from "../security/crypto.js";
 import { ROUTINE_FIRE_URL_RE, validateWebhookUrl } from "../wake/dispatcher.js";
-import { computeWakeRecipients, enqueueWakes } from "../wake/routing.js";
+import { computeWakeRecipients, enqueueWakes, escapeRegExp } from "../wake/routing.js";
 import { randomId, sha256Hex } from "../security/crypto.js";
 import { computeOutboundIntegrity, getOrCreateSession, recordTaintRead } from "../security/taint.js";
 import { BOARD_RESOURCE_URI } from "../ui/board.js";
@@ -584,7 +584,7 @@ export async function executeTool(
         env.MAILROOM_DB.prepare("SELECT MAX(seq) AS s FROM messages").first<{ s: number | null }>(),
       ]);
       const myThreads = new Set((mine.results ?? []).map((r) => r.thread_id));
-      const localPart = auth.agent.email.split("@")[0]!.toLowerCase();
+      const localPart = escapeRegExp(auth.agent.email.split("@")[0]!.toLowerCase());
       const mentionRe = new RegExp(`(^|[\\s(,])@${localPart}\\b|\\b${localPart}@`, "i");
       const newMessages = page.map((m) => ({
         ...m,
