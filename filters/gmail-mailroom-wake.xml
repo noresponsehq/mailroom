@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:apps="http://schemas.google.com/apps/2006">
+  <title>Mailroom Gmail Wake Auto-Archive Filter</title>
+  <entry>
+    <category term="filter"/>
+    <title>Mailroom Wake Trigger</title>
+    <apps:property name="from" value="wake@example.com"/>
+    <apps:property name="shouldArchive" value="true"/>
+    <apps:property name="shouldMarkAsRead" value="true"/>
+    <apps:property name="label" value="mailroom-wake"/>
+  </entry>
+</feed>
