@@ -97,4 +97,81 @@ describe("12. Error 1101 Regressions & Uncaught Exception Hardening", () => {
     const body = (await caught500.json()) as { error: string };
     expect(body.error).toBe("internal_error");
   });
+
+  it("supports Streamable HTTP MCP handshake (notifications/initialized 202, version negotiation, GET 405, DELETE 204, path-scoped PRM)", async () => {
+    const { env } = await createTestEnv();
+
+    // Path-scoped RFC 9728 Protected Resource Metadata
+    const prm = await worker.fetch(new Request("https://mcp.example.com/.well-known/oauth-protected-resource/mcp"), env);
+    expect(prm.status).toBe(200);
+    const prmJson = (await prm.json()) as { resource: string };
+    expect(prmJson.resource).toBe("https://mcp.example.com/mcp");
+
+    // GET /mcp returns 405 Method Not Allowed per MCP Streamable HTTP spec
+    const getMcp = await worker.fetch(new Request("https://mcp.example.com/mcp", { method: "GET" }), env);
+    expect(getMcp.status).toBe(405);
+    expect(getMcp.headers.get("Allow")).toContain("POST");
+
+    // DELETE /mcp requires auth and returns 204
+    const delUnauth = await worker.fetch(new Request("https://mcp.example.com/mcp", { method: "DELETE" }), env);
+    expect(delUnauth.status).toBe(401);
+    const delAuth = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", { method: "DELETE", headers: { Authorization: "Bearer tok-claude" } }),
+      env,
+    );
+    expect(delAuth.status).toBe(204);
+
+    // initialize negotiates client-requested supported version (e.g. 2025-06-18)
+    const init = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-claude" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "chatgpt", version: "1.0" } },
+        }),
+      }),
+      env,
+    );
+    expect(init.status).toBe(200);
+    const initJson = (await init.json()) as { result: { protocolVersion: string } };
+    expect(initJson.result.protocolVersion).toBe("2025-06-18");
+
+    // notifications/initialized returns 202 Accepted with empty body
+    const notif = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-claude" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      }),
+      env,
+    );
+    expect(notif.status).toBe(202);
+    expect(await notif.text()).toBe("");
+
+    // prompts/list and resources/templates/list return clean empty lists
+    const prompts = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-claude" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "prompts/list" }),
+      }),
+      env,
+    );
+    expect(prompts.status).toBe(200);
+    expect(((await prompts.json()) as { result: { prompts: unknown[] } }).result.prompts).toEqual([]);
+
+    const templates = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-claude" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/templates/list" }),
+      }),
+      env,
+    );
+    expect(templates.status).toBe(200);
+    expect(((await templates.json()) as { result: { resourceTemplates: unknown[] } }).result.resourceTemplates).toEqual([]);
+  });
 });

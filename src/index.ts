@@ -56,7 +56,11 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       return Response.json({ ok: true, service: "mailroom", version: "0.4.0" });
     }
 
-    if (request.method === "GET" && pathname === "/.well-known/oauth-protected-resource") {
+    if (
+      request.method === "GET" &&
+      (pathname === "/.well-known/oauth-protected-resource" ||
+        pathname === "/.well-known/oauth-protected-resource/mcp")
+    ) {
       return Response.json(protectedResourceMetadata(env));
     }
 
@@ -99,6 +103,16 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       const auth = await authenticateRequest(request, env);
       if (!auth) return unauthorizedResponse(env);
       return handleMcpRequest(request, env, auth);
+    }
+
+    if (request.method === "GET" && pathname === "/mcp") {
+      return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST, DELETE" } });
+    }
+
+    if (request.method === "DELETE" && pathname === "/mcp") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      return new Response(null, { status: 204 });
     }
 
     if (request.method === "GET" && pathname === "/.well-known/jmap") {

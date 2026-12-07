@@ -6,6 +6,7 @@ import { executeTool, getToolDefinitions } from "./tools.js";
 
 const MCP_2026_VERSION = "2026-07-28";
 const MCP_2025_VERSION = "2025-11-25";
+const SUPPORTED_LEGACY_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]);
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -52,6 +53,17 @@ export async function handleMcpRequest(
     headers["Mcp-Session-Id"] = auth.session_id || (await mintStatelessSessionId(env, auth.agent.id));
   }
 
+  // Per MCP Streamable HTTP spec, JSON-RPC notifications (no id, or notifications/*) return 202 Accepted with no body
+  if (body.method.startsWith("notifications/") || (body.id === undefined && body.method !== "initialize")) {
+    const notifHeaders: Record<string, string> = {
+      "MCP-Protocol-Version": headers["MCP-Protocol-Version"]!,
+    };
+    if (headers["Mcp-Session-Id"]) {
+      notifHeaders["Mcp-Session-Id"] = headers["Mcp-Session-Id"];
+    }
+    return new Response(null, { status: 202, headers: notifHeaders });
+  }
+
   const serverInfo = {
     name: "mailroom",
     version: "0.4.0",
@@ -69,17 +81,24 @@ export async function handleMcpRequest(
 
   switch (body.method) {
     case "initialize": {
+      const requestedVersion = String((body.params as { protocolVersion?: string } | undefined)?.protocolVersion ?? "");
+      const negotiatedVersion =
+        isV2 || requestedVersion === MCP_2026_VERSION
+          ? MCP_2026_VERSION
+          : SUPPORTED_LEGACY_VERSIONS.has(requestedVersion)
+            ? requestedVersion
+            : MCP_2025_VERSION;
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: rpcId,
           result: {
-            protocolVersion: isV2 ? MCP_2026_VERSION : MCP_2025_VERSION,
+            protocolVersion: negotiatedVersion,
             serverInfo,
             capabilities,
           },
         }),
-        { status: 200, headers },
+        { status: 200, headers: { ...headers, "MCP-Protocol-Version": negotiatedVersion } },
       );
     }
 
@@ -195,6 +214,20 @@ export async function handleMcpRequest(
           id: rpcId,
           result: wireResult,
         }),
+        { status: 200, headers },
+      );
+    }
+
+    case "prompts/list": {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { prompts: [] } }),
+        { status: 200, headers },
+      );
+    }
+
+    case "resources/templates/list": {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { resourceTemplates: [] } }),
         { status: 200, headers },
       );
     }
