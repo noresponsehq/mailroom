@@ -107,14 +107,17 @@ export async function createTestEnv(overrides: Partial<Env> = {}): Promise<TestH
   const SQL = await sqlPromise;
   const sqlDb = new SQL.Database();
 
-  const migrationPath = path.resolve("migrations/0001_init.sql");
-  const migrationSql = fs
-    .readFileSync(migrationPath, "utf8")
-    .replace(
-      /CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5\([\s\S]*?\);/i,
-      `CREATE TABLE IF NOT EXISTS messages_fts (message_id TEXT, project TEXT, principal TEXT, subject TEXT, body_preview TEXT);`,
-    );
-  sqlDb.run(migrationSql);
+  const migDir = path.resolve("migrations");
+  const migFiles = fs.readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort();
+  for (const mf of migFiles) {
+    const migrationSql = fs
+      .readFileSync(path.join(migDir, mf), "utf8")
+      .replace(
+        /CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5\([\s\S]*?\);/i,
+        `CREATE TABLE IF NOT EXISTS messages_fts (message_id TEXT, project TEXT, principal TEXT, subject TEXT, body_preview TEXT);`,
+      );
+    sqlDb.run(migrationSql);
+  }
 
   const r2Store = new Map<string, { data: Uint8Array; contentType: string }>();
   const queued: QueuePointerPayload[] = [];
