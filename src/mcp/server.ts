@@ -1,0 +1,197 @@
+import { mintStatelessSessionId } from "../auth/oauth.js";
+import { BOARD_HTML, BOARD_MIME_TYPE, BOARD_RESOURCE_URI } from "../ui/board.js";
+import type { AuthContext, Env } from "../types.js";
+import { executeTool, getToolDefinitions } from "./tools.js";
+
+const MCP_2026_VERSION = "2026-07-28";
+const MCP_2025_VERSION = "2025-11-25";
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+export async function handleMcpRequest(
+  request: Request,
+  env: Env,
+  auth: AuthContext,
+): Promise<Response> {
+  const versionHeader = request.headers.get("mcp-protocol-version") ?? "";
+  const isV2 = versionHeader === MCP_2026_VERSION;
+
+  const body = (await request.json().catch(() => null)) as JsonRpcRequest | null;
+  if (!body || typeof body.method !== "string") {
+    return jsonRpcError(null, -32600, "Invalid JSON-RPC request", 400);
+  }
+
+  const rpcId = body.id ?? null;
+
+  if (isV2) {
+    const hdrMethod = request.headers.get("mcp-method");
+    if (hdrMethod && hdrMethod !== body.method) {
+      return jsonRpcError(rpcId, -32020, `HeaderMismatch: Mcp-Method '${hdrMethod}' != '${body.method}'`, 400);
+    }
+    if (body.method === "tools/call") {
+      const toolName = String((body.params as { name?: string } | undefined)?.name ?? "");
+      const hdrName = request.headers.get("mcp-name");
+      if (hdrName && hdrName !== toolName) {
+        return jsonRpcError(rpcId, -32020, `HeaderMismatch: Mcp-Name '${hdrName}' != '${toolName}'`, 400);
+      }
+    }
+  }
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "MCP-Protocol-Version": isV2 ? MCP_2026_VERSION : MCP_2025_VERSION,
+  };
+
+  if (!isV2) {
+    headers["Mcp-Session-Id"] = auth.session_id || (await mintStatelessSessionId(env, auth.agent.id));
+  }
+
+  const serverInfo = {
+    name: "mailroom",
+    version: "0.4.0",
+  };
+
+  const capabilities = {
+    tools: { listChanged: false },
+    resources: { listChanged: false },
+    events: { supported: true, webhookStandard: "standard-webhooks" },
+    extensions: {
+      "io.modelcontextprotocol/events": { supported: true },
+      "io.modelcontextprotocol/ui": { supported: true, mimeType: BOARD_MIME_TYPE },
+    },
+  };
+
+  switch (body.method) {
+    case "initialize": {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            protocolVersion: isV2 ? MCP_2026_VERSION : MCP_2025_VERSION,
+            serverInfo,
+            capabilities,
+          },
+        }),
+        { status: 200, headers },
+      );
+    }
+
+    case "server/discover": {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            protocolVersion: MCP_2026_VERSION,
+            serverInfo,
+            capabilities,
+            tools: getToolDefinitions(env),
+            resources: [
+              {
+                uri: BOARD_RESOURCE_URI,
+                name: "Mailroom Live Board",
+                mimeType: BOARD_MIME_TYPE,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers },
+      );
+    }
+
+    case "tools/list": {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: { tools: getToolDefinitions(env) },
+        }),
+        { status: 200, headers },
+      );
+    }
+
+    case "resources/list": {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            resources: [
+              {
+                uri: BOARD_RESOURCE_URI,
+                name: "Mailroom Live Board",
+                description: "Zero-CORS SEP-1865 Kanban, Blind RFC Voter, and Lease Viewer",
+                mimeType: BOARD_MIME_TYPE,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers },
+      );
+    }
+
+    case "resources/read": {
+      const uri = String((body.params as { uri?: string } | undefined)?.uri ?? "");
+      if (uri !== BOARD_RESOURCE_URI) {
+        return jsonRpcError(rpcId, -32002, `Resource not found: ${uri}`, 404);
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            contents: [
+              {
+                uri: BOARD_RESOURCE_URI,
+                mimeType: BOARD_MIME_TYPE,
+                text: BOARD_HTML,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers },
+      );
+    }
+
+    case "tools/call": {
+      const params = (body.params as { name?: string; arguments?: Record<string, unknown> } | undefined) ?? {};
+      const toolName = String(params.name ?? "");
+      const toolArgs = params.arguments ?? {};
+      const result = await executeTool(env, auth, toolName, toolArgs);
+      const wireResult = isV2 ? { resultType: "complete", ...result } : result;
+
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: wireResult,
+        }),
+        { status: 200, headers },
+      );
+    }
+
+    case "ping": {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: {} }), { status: 200, headers });
+    }
+
+    default:
+      return jsonRpcError(rpcId, -32601, `Method not found: ${body.method}`, 404);
+  }
+}
+
+function jsonRpcError(id: string | number | null, code: number, message: string, status: number): Response {
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: { code, message },
+    }),
+    { status, headers: { "Content-Type": "application/json" } },
+  );
+}

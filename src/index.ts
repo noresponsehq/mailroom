@@ -1,0 +1,272 @@
+import {
+  authenticateRequest,
+  authorizationServerMetadata,
+  handleOAuthAuthorize,
+  handleOAuthRegister,
+  handleOAuthToken,
+  protectedResourceMetadata,
+  unauthorizedResponse,
+} from "./auth/oauth.js";
+import { checkPathConflicts } from "./coordination/leases.js";
+import { resolveExpiredRfcs } from "./coordination/rfc.js";
+import { mintExecutionReceipt, reapExpiredTasksAndLeases } from "./coordination/tasks.js";
+import { handleInboundEmail } from "./email/inbound.js";
+import { buildMirrorEnvelope, formatAngleId, verifyDownloadSignature } from "./email/threading.js";
+import { buildAppleMobileConfig, handleJmapRequest, jmapSessionDocument } from "./jmap/jmap.js";
+import { handleMcpRequest } from "./mcp/server.js";
+import { hmacVerifyHex } from "./security/crypto.js";
+import { dispatchAgentWake, triggerP0Fallbacks } from "./wake/dispatcher.js";
+import type {
+  AgentRecord,
+  AttachmentRecord,
+  Env,
+  MessageRecord,
+  QueuePointerPayload,
+  ThreadRecord,
+} from "./types.js";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    if (request.method === "GET" && pathname === "/health") {
+      return Response.json({ ok: true, service: "mailroom", version: "0.4.0" });
+    }
+
+    if (request.method === "GET" && pathname === "/.well-known/oauth-protected-resource") {
+      return Response.json(protectedResourceMetadata(env));
+    }
+
+    if (request.method === "GET" && pathname === "/.well-known/oauth-authorization-server") {
+      return Response.json(authorizationServerMetadata(env));
+    }
+
+    if (request.method === "POST" && pathname === "/oauth/register") {
+      return handleOAuthRegister(request, env);
+    }
+
+    if (request.method === "GET" && pathname === "/oauth/authorize") {
+      return handleOAuthAuthorize(request, env);
+    }
+
+    if (request.method === "POST" && pathname === "/oauth/token") {
+      return handleOAuthToken(request, env);
+    }
+
+    if (request.method === "GET" && pathname === "/oauth/userinfo") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      return Response.json({
+        sub: auth.agent.id,
+        name: auth.agent.name,
+        email: auth.agent.email,
+        email_verified: true,
+      });
+    }
+
+    if (request.method === "POST" && pathname === "/mcp") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      return handleMcpRequest(request, env, auth);
+    }
+
+    if (request.method === "GET" && pathname === "/.well-known/jmap") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      return Response.json(jmapSessionDocument(env));
+    }
+
+    if (request.method === "POST" && pathname === "/jmap") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      return handleJmapRequest(request, env);
+    }
+
+    if (request.method === "GET" && pathname === "/profile.mobileconfig") {
+      return new Response(buildAppleMobileConfig(env), {
+        headers: {
+          "Content-Type": "application/x-apple-aspen-config",
+          "Content-Disposition": 'attachment; filename="mailroom.mobileconfig"',
+        },
+      });
+    }
+
+    if (request.method === "GET" && pathname.startsWith("/dl/")) {
+      const attachmentId = decodeURIComponent(pathname.slice(4));
+      const okSig = await verifyDownloadSignature(
+        env,
+        attachmentId,
+        url.searchParams.get("exp"),
+        url.searchParams.get("sig"),
+      );
+      if (!okSig) return new Response("Invalid or expired download link", { status: 403 });
+
+      const att = await env.MAILROOM_DB.prepare("SELECT * FROM attachments WHERE id = ?1")
+        .bind(attachmentId)
+        .first<AttachmentRecord>();
+      if (!att) return new Response("Not found", { status: 404 });
+
+      const obj = await env.MAILROOM_BLOBS.get(att.r2_key);
+      if (!obj) return new Response("Blob not found", { status: 404 });
+
+      return new Response(obj.body, {
+        headers: {
+          "Content-Type": att.content_type,
+          "Content-Disposition": `attachment; filename="${att.filename.replace(/["\r\n]/g, "")}"`,
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox",
+        },
+      });
+    }
+
+    if (request.method === "POST" && pathname === "/api/leases/check") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      const body = (await request.json().catch(() => null)) as { project?: string; paths?: string[] } | null;
+      if (!body?.project || !Array.isArray(body.paths)) {
+        return Response.json({ error: "project and paths[] required" }, { status: 400 });
+      }
+      const conflicts = await checkPathConflicts(env.MAILROOM_DB, body.project, body.paths, auth.agent.id);
+      return Response.json({ ok: conflicts.length === 0, conflicts }, { status: conflicts.length === 0 ? 200 : 409 });
+    }
+
+    if (request.method === "POST" && pathname === "/webhooks/github") {
+      return handleGitHubWebhook(request, env);
+    }
+
+    return new Response("Not Found", { status: 404 });
+  },
+
+  async email(message: { from: string; to: string; raw: ReadableStream<Uint8Array>; rawSize?: number }, env: Env): Promise<void> {
+    await handleInboundEmail(env, message);
+  },
+
+  async queue(batch: MessageBatch<QueuePointerPayload>, env: Env): Promise<void> {
+    for (const msg of batch.messages) {
+      const payload = msg.body;
+      try {
+        if (payload.kind === "mirror_email" && payload.message_id && payload.thread_id) {
+          await processMirrorJob(env, payload.message_id, payload.thread_id);
+        } else if (payload.kind === "wake_agent" && payload.agent_id && payload.message_id && payload.thread_id) {
+          await processWakeJob(env, payload);
+        }
+        msg.ack();
+      } catch {
+        msg.retry();
+      }
+    }
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    const now = Date.now();
+    await Promise.all([
+      reapExpiredTasksAndLeases(env.MAILROOM_DB, now),
+      resolveExpiredRfcs(env.MAILROOM_DB, now),
+      triggerP0Fallbacks(env, now),
+    ]);
+  },
+};
+
+async function processMirrorJob(env: Env, messageId: string, threadId: string): Promise<void> {
+  if (!env.EMAIL) return;
+  const [msg, thread] = await Promise.all([
+    env.MAILROOM_DB.prepare("SELECT * FROM messages WHERE id = ?1").bind(messageId).first<MessageRecord>(),
+    env.MAILROOM_DB.prepare("SELECT * FROM threads WHERE id = ?1").bind(threadId).first<ThreadRecord>(),
+  ]);
+  if (!msg || !thread) return;
+
+  const agent = msg.sender_agent_id
+    ? await env.MAILROOM_DB.prepare("SELECT * FROM agents WHERE id = ?1").bind(msg.sender_agent_id).first<AgentRecord>()
+    : null;
+
+  const attIds: string[] = JSON.parse(msg.attachments_json || "[]");
+  const attachments = attIds.length
+    ? (
+        await env.MAILROOM_DB.prepare(
+          "SELECT * FROM attachments WHERE id IN (SELECT value FROM json_each(?1))",
+        )
+          .bind(JSON.stringify(attIds))
+          .all<AttachmentRecord>()
+      ).results ?? []
+    : [];
+
+  const proposal = await env.MAILROOM_DB.prepare(
+    "SELECT approval_nonce FROM action_proposals WHERE message_id = ?1 AND status = 'quarantined'",
+  )
+    .bind(msg.id)
+    .first<{ approval_nonce: string }>();
+
+  const envelope = await buildMirrorEnvelope({
+    env,
+    thread,
+    senderName: agent?.name ?? msg.principal,
+    senderPrincipal: msg.principal,
+    integrity: msg.integrity_floor,
+    bodyText: msg.body_preview,
+    attachments,
+    approvalNonce: proposal?.approval_nonce,
+  });
+
+  const sent = await env.EMAIL.send(envelope);
+  if (sent && sent.messageId) {
+    const cfMsgId = formatAngleId(sent.messageId);
+    const refs: string[] = JSON.parse(thread.references_json || "[]");
+    if (!refs.includes(cfMsgId)) refs.push(cfMsgId);
+    await env.MAILROOM_DB.batch([
+      env.MAILROOM_DB.prepare("UPDATE messages SET rfc_message_id = ?1 WHERE id = ?2").bind(cfMsgId, msg.id),
+      env.MAILROOM_DB.prepare("UPDATE threads SET last_rfc_message_id = ?1, references_json = ?2 WHERE id = ?3").bind(
+        cfMsgId,
+        JSON.stringify(refs),
+        thread.id,
+      ),
+    ]);
+  }
+}
+
+async function processWakeJob(env: Env, payload: QueuePointerPayload): Promise<void> {
+  const [agent, msg] = await Promise.all([
+    env.MAILROOM_DB.prepare("SELECT * FROM agents WHERE id = ?1").bind(payload.agent_id).first<AgentRecord>(),
+    env.MAILROOM_DB.prepare("SELECT * FROM messages WHERE id = ?1").bind(payload.message_id).first<MessageRecord>(),
+  ]);
+  if (!agent || !msg) return;
+
+  await dispatchAgentWake(env, agent, {
+    idempotency_key: payload.idempotency_key,
+    thread_id: msg.thread_id,
+    message_id: msg.id,
+    integrity_floor: msg.integrity_floor,
+    claim_epoch: payload.claim_epoch,
+    summary: msg.body_preview,
+  });
+}
+
+async function handleGitHubWebhook(request: Request, env: Env): Promise<Response> {
+  const rawBody = await request.text();
+  if (env.GITHUB_WEBHOOK_SECRET) {
+    const sigHeader = request.headers.get("x-hub-signature-256") ?? "";
+    const provided = sigHeader.startsWith("sha256=") ? sigHeader.slice(7) : "";
+    const ok = await hmacVerifyHex(env.GITHUB_WEBHOOK_SECRET, rawBody, provided);
+    if (!ok) return Response.json({ error: "invalid_signature" }, { status: 401 });
+  }
+
+  const event = request.headers.get("x-github-event") ?? "";
+  const body = JSON.parse(rawBody || "{}") as Record<string, unknown>;
+
+  if (event === "check_run" || event === "workflow_run") {
+    const run = (body.check_run ?? body.workflow_run ?? {}) as Record<string, unknown>;
+    const conclusion = String(run.conclusion ?? "");
+    const headSha = String(run.head_sha ?? (run.head_commit as { id?: string } | undefined)?.id ?? "");
+    if (conclusion && headSha) {
+      const receipt = await mintExecutionReceipt(env, {
+        kind: "ci_check",
+        state_hash: headSha,
+        exit_code: conclusion === "success" ? 0 : 1,
+        issuer: `github:${event}`,
+      });
+      return Response.json({ ok: true, receipt_id: receipt.id, exit_code: receipt.exit_code });
+    }
+  }
+
+  return Response.json({ ok: true, ignored: true });
+}
