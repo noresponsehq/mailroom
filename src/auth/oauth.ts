@@ -1,6 +1,7 @@
-import { extractCfAccessJwt, verifyCfAccessJwt } from "./cf-access.js";
+import { extractCfAccessJwt, verifyCfAccessJwt, type CfAccessIdentity } from "./cf-access.js";
 import { fetchCimdDocument, verifyClientAssertionJwt, verifyClientSecret } from "./cimd.js";
 import { hmacSignHex, randomId, sha256Base64Url, sha256Hex } from "../security/crypto.js";
+import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 import type { AgentRecord, AuthContext, Env } from "../types.js";
 
 export function isLoopbackRedirectMatch(registered: string, candidate: string): boolean {
@@ -110,7 +111,7 @@ export async function handleOAuthRegister(request: Request, env: Env): Promise<R
 export async function handleOAuthAuthorize(
   request: Request,
   env: Env,
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
 ): Promise<Response> {
   const url = new URL(request.url);
   const clientId = url.searchParams.get("client_id") ?? "";
@@ -120,14 +121,16 @@ export async function handleOAuthAuthorize(
   const codeMethod = url.searchParams.get("code_challenge_method") ?? "S256";
   const resource = url.searchParams.get("resource") ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`;
   const scope = url.searchParams.get("scope") ?? "mailroom:read mailroom:write";
-  const agentId = url.searchParams.get("agent_id") ?? "agent_default";
+  const requestedAgentId = url.searchParams.get("agent_id");
 
+  let verifiedIdentity: CfAccessIdentity | null = null;
   if (env.CF_ACCESS_REQUIRED !== "false") {
     if (!env.CF_ACCESS_TEAM_DOMAIN || !env.CF_ACCESS_AUD) {
       return Response.json(
         {
           error: "server_error",
-          error_description: "Cloudflare Access is required by default. Configure CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD (or set CF_ACCESS_REQUIRED=false for local dev).",
+          error_description:
+            "Cloudflare Access is required by default. Configure CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD (or set CF_ACCESS_REQUIRED=false for local dev).",
         },
         { status: 503 },
       );
@@ -146,10 +149,18 @@ export async function handleOAuthAuthorize(
         { status: 403 },
       );
     }
+    verifiedIdentity = check.identity;
   }
 
   if (!clientId || !redirectUri || !codeChallenge || codeMethod !== "S256") {
     return Response.json({ error: "invalid_request" }, { status: 400 });
+  }
+
+  let target: URL;
+  try {
+    target = new URL(redirectUri);
+  } catch {
+    return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
   }
 
   let client = await env.MAILROOM_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?1")
@@ -183,9 +194,42 @@ export async function handleOAuthAuthorize(
     return Response.json({ error: "unauthorized_client" }, { status: 400 });
   }
 
-  const allowed: string[] = JSON.parse(client.redirect_uris_json || "[]");
+  let allowed: string[] = [];
+  try {
+    allowed = JSON.parse(client.redirect_uris_json || "[]");
+  } catch {
+    allowed = [];
+  }
   if (!allowed.some((u) => isLoopbackRedirectMatch(u, redirectUri))) {
     return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
+  }
+
+  let agentId = requestedAgentId ?? "agent_default";
+  if (verifiedIdentity?.email) {
+    const ensured = await ensureAgentExists(env.MAILROOM_DB, {
+      id: requestedAgentId ?? `cf_${verifiedIdentity.sub || verifiedIdentity.email}`,
+      email: verifiedIdentity.email,
+      name: verifiedIdentity.email.split("@")[0] || "Owner",
+      lab: "cloudflare_access",
+      rhythm: "cloud_async",
+      min_integrity: 2,
+    });
+    agentId = ensured.id;
+  } else {
+    const existing = await env.MAILROOM_DB.prepare("SELECT id FROM agents WHERE id = ?1")
+      .bind(agentId)
+      .first<{ id: string }>();
+    if (!existing) {
+      const ensured = await ensureAgentExists(env.MAILROOM_DB, {
+        id: agentId,
+        email: `${agentId}@${env.MAILROOM_DOMAIN}`,
+        name: agentId,
+        lab: "oauth",
+        rhythm: "cloud_async",
+        min_integrity: 2,
+      });
+      agentId = ensured.id;
+    }
   }
 
   const rawCode = randomId("code");
@@ -199,7 +243,6 @@ export async function handleOAuthAuthorize(
     .bind(codeHash, clientId, agentId, redirectUri, codeChallenge, resource, scope, expiresAt)
     .run();
 
-  const target = new URL(redirectUri);
   target.searchParams.set("code", rawCode);
   if (state) target.searchParams.set("state", state);
   target.searchParams.set("iss", env.MAILROOM_MCP_ORIGIN);
@@ -210,12 +253,19 @@ export async function handleOAuthAuthorize(
 export async function handleOAuthToken(
   request: Request,
   env: Env,
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
 ): Promise<Response> {
   const ct = request.headers.get("content-type") ?? "";
-  const params = ct.includes("application/json")
-    ? new URLSearchParams(Object.entries((await request.json()) as Record<string, string>))
-    : new URLSearchParams(await request.text());
+  let params: URLSearchParams;
+  if (ct.includes("application/json")) {
+    const parsed = (await request.json().catch(() => null)) as Record<string, string> | null;
+    if (!parsed || typeof parsed !== "object") {
+      return Response.json({ error: "invalid_request", error_description: "Malformed JSON body" }, { status: 400 });
+    }
+    params = new URLSearchParams(Object.entries(parsed).map(([k, v]) => [k, String(v ?? "")]));
+  } else {
+    params = new URLSearchParams(await request.text());
+  }
 
   const grantType = params.get("grant_type");
   const code = params.get("code") ?? "";
@@ -268,10 +318,14 @@ export async function handleOAuthToken(
       const authHdr = request.headers.get("authorization") ?? "";
       let provided: string | null = null;
       if (authHdr.startsWith("Basic ")) {
-        const decoded = atob(authHdr.slice(6).trim());
-        const colon = decoded.indexOf(":");
-        if (colon !== -1 && decoded.slice(0, colon) === client.client_id) {
-          provided = decoded.slice(colon + 1);
+        try {
+          const decoded = atob(authHdr.slice(6).trim());
+          const colon = decoded.indexOf(":");
+          if (colon !== -1 && decoded.slice(0, colon) === client.client_id) {
+            provided = decoded.slice(colon + 1);
+          }
+        } catch {
+          return Response.json({ error: "invalid_client", error_description: "Malformed Basic auth header" }, { status: 401 });
         }
       }
       const okSec = await verifyClientSecret(provided, client.client_secret_hash);
@@ -286,14 +340,15 @@ export async function handleOAuthToken(
       ) {
         return Response.json({ error: "invalid_client" }, { status: 401 });
       }
-      const jwksResp = await fetcher(client.jwks_uri, { redirect: "error" });
-      if (!jwksResp.ok) return Response.json({ error: "invalid_client" }, { status: 401 });
-      const jwks = (await jwksResp.json()) as { keys: Array<JsonWebKey & { kid?: string }> };
+      const jwksFetch = await safeFetchNoRedirect(client.jwks_uri, { method: "GET" }, fetcher);
+      if (!jwksFetch.ok || !jwksFetch.response.ok) return Response.json({ error: "invalid_client" }, { status: 401 });
+      const jwks = (await jwksFetch.response.json().catch(() => null)) as { keys?: Array<JsonWebKey & { kid?: string }> } | null;
+      if (!jwks || !Array.isArray(jwks.keys)) return Response.json({ error: "invalid_client" }, { status: 401 });
       const check = await verifyClientAssertionJwt({
         assertion,
         expectedClientId: client.client_id,
         expectedAudience: `${env.MAILROOM_MCP_ORIGIN}/oauth/token`,
-        jwks,
+        jwks: { keys: jwks.keys },
       });
       if (!check.valid) return Response.json({ error: "invalid_client", error_description: check.reason }, { status: 401 });
     }
@@ -328,7 +383,7 @@ export async function handleOAuthToken(
 export async function authenticateRequest(
   request: Request,
   env: Env,
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
 ): Promise<AuthContext | null> {
   const sessionHeader = request.headers.get("mcp-session-id") ?? request.headers.get("x-mailroom-session");
   const cfJwt = extractCfAccessJwt(request);
@@ -395,21 +450,32 @@ export async function mintStatelessSessionId(env: Env, agentId: string): Promise
   return `${agentId}.${nonce}.${sig}`;
 }
 
-async function ensureAgentExists(
+export async function ensureAgentExists(
   db: D1Database,
   info: { id: string; email: string; name: string; lab: string; rhythm?: "mcp_local" | "cloud_async"; min_integrity?: 0 | 1 | 2 | 3 },
 ): Promise<AgentRecord> {
-  const existing = await db.prepare("SELECT * FROM agents WHERE id = ?1").bind(info.id).first<AgentRecord>();
+  const normEmail = info.email.toLowerCase();
+  const existing = await db
+    .prepare("SELECT * FROM agents WHERE id = ?1 OR lower(email) = ?2 LIMIT 1")
+    .bind(info.id, normEmail)
+    .first<AgentRecord>();
   if (existing) return existing;
 
   const now = Date.now();
   await db
     .prepare(
-      `INSERT INTO agents (id, email, name, lab, rhythm, min_integrity, wake_kind, cooldown_until, cursor_seq, created_at)
+      `INSERT OR IGNORE INTO agents (id, email, name, lab, rhythm, min_integrity, wake_kind, cooldown_until, cursor_seq, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'cursor', 0, 0, ?7)`,
     )
-    .bind(info.id, info.email, info.name, info.lab, info.rhythm ?? "mcp_local", info.min_integrity ?? 2, now)
+    .bind(info.id, normEmail, info.name, info.lab, info.rhythm ?? "mcp_local", info.min_integrity ?? 2, now)
     .run();
 
-  return (await db.prepare("SELECT * FROM agents WHERE id = ?1").bind(info.id).first<AgentRecord>())!;
+  const resolved = await db
+    .prepare("SELECT * FROM agents WHERE id = ?1 OR lower(email) = ?2 LIMIT 1")
+    .bind(info.id, normEmail)
+    .first<AgentRecord>();
+  if (!resolved) {
+    throw new Error(`Failed to ensure agent record for ${info.id}`);
+  }
+  return resolved;
 }

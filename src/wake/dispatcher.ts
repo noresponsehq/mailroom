@@ -1,3 +1,4 @@
+import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 import { appError, err, ok, type AppError, type Result } from "../result.js";
 import { hmacSignHex, randomId } from "../security/crypto.js";
 import { canWakeAgent } from "../security/taint.js";
@@ -47,7 +48,7 @@ export async function dispatchAgentWake(
     claim_epoch?: number;
     summary: string;
   },
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
 ): Promise<Result<{ status: string; transport: string }, AppError>> {
   const now = Date.now();
 
@@ -87,20 +88,23 @@ export async function dispatchAgentWake(
     const urlCheck = validateWebhookUrl(targetUrl, env.MAILROOM_ALLOWED_WEBHOOK_HOSTS);
     if (!urlCheck.ok) return urlCheck;
 
-    const resp = await fetcher(urlCheck.value.toString(), {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        ...(env.ANTHROPIC_API_KEY ? { "x-api-key": env.ANTHROPIC_API_KEY } : {}),
+    const fetched = await safeFetchNoRedirect(
+      urlCheck.value.toString(),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(env.ANTHROPIC_API_KEY ? { "x-api-key": env.ANTHROPIC_API_KEY } : {}),
+        },
+        body: JSON.stringify({
+          thread_id: params.thread_id,
+          message_id: params.message_id,
+          claim_epoch: params.claim_epoch ?? 0,
+        }),
       },
-      body: JSON.stringify({
-        thread_id: params.thread_id,
-        message_id: params.message_id,
-        claim_epoch: params.claim_epoch ?? 0,
-      }),
-    });
-    const status = resp.ok ? "fired" : `failed_${resp.status}`;
+      fetcher,
+    );
+    const status = !fetched.ok ? `failed_${fetched.reason}` : fetched.response.ok ? "fired" : `failed_${fetched.response.status}`;
     await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "routine_fire", params.thread_id, status, now);
     return ok({ status, transport: "routine_fire" });
   }
@@ -121,18 +125,21 @@ export async function dispatchAgentWake(
     });
     const sig = await hmacSignHex(env.HMAC_SECRET, `${eventId}.${ts}.${payload}`);
 
-    const resp = await fetcher(urlCheck.value.toString(), {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        "webhook-id": eventId,
-        "webhook-timestamp": ts,
-        "webhook-signature": `v1,${sig}`,
+    const fetched = await safeFetchNoRedirect(
+      urlCheck.value.toString(),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "webhook-id": eventId,
+          "webhook-timestamp": ts,
+          "webhook-signature": `v1,${sig}`,
+        },
+        body: payload,
       },
-      body: payload,
-    });
-    const status = resp.ok ? "delivered" : `failed_${resp.status}`;
+      fetcher,
+    );
+    const status = !fetched.ok ? `failed_${fetched.reason}` : fetched.response.ok ? "delivered" : `failed_${fetched.response.status}`;
     await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "mcp_events", params.thread_id, status, now);
     return ok({ status, transport: "mcp_events" });
   }

@@ -1,4 +1,5 @@
 import { base64UrlToBytes, sha256Hex, timingSafeEqual } from "../security/crypto.js";
+import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 
 const PRIVATE_IP_RE = /^(?:127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.|::1|fc|fd|fe80)/i;
 
@@ -13,7 +14,7 @@ export interface CimdDocument {
 
 export async function fetchCimdDocument(
   clientId: string,
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
 ): Promise<CimdDocument | null> {
   let parsed: URL;
   try {
@@ -25,14 +26,14 @@ export async function fetchCimdDocument(
   const host = parsed.hostname.toLowerCase();
   if (host === "localhost" || PRIVATE_IP_RE.test(host)) return null;
 
-  const resp = await fetcher(parsed.toString(), {
-    method: "GET",
-    redirect: "error",
-    headers: { Accept: "application/json" },
-  });
-  if (!resp.ok) return null;
+  const fetched = await safeFetchNoRedirect(
+    parsed.toString(),
+    { method: "GET", headers: { Accept: "application/json" } },
+    fetcher,
+  );
+  if (!fetched.ok || !fetched.response.ok) return null;
 
-  const doc = (await resp.json().catch(() => null)) as CimdDocument | null;
+  const doc = (await fetched.response.json().catch(() => null)) as CimdDocument | null;
   if (!doc || doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
   return doc;
 }

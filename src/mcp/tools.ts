@@ -394,7 +394,12 @@ export async function executeTool(
       const filename = String(args.filename ?? "artifact.bin");
       const contentType = String(args.content_type ?? "application/octet-stream");
       const base64 = String(args.base64 ?? "");
-      const binaryStr = atob(base64);
+      let binaryStr: string;
+      try {
+        binaryStr = atob(base64);
+      } catch {
+        return errTool("Invalid base64 payload", "BAD_REQUEST");
+      }
       const bytes = new Uint8Array(binaryStr.length);
       for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
 

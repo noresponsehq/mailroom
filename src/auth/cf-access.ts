@@ -1,4 +1,5 @@
 import { base64UrlToBytes } from "../security/crypto.js";
+import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 import type { Env } from "../types.js";
 
 export interface CfAccessIdentity {
@@ -23,38 +24,53 @@ export function extractCfAccessJwt(request: Request): string | null {
 
   const cookie = request.headers.get("cookie") ?? "";
   const match = cookie.match(/(?:^|;\s*)CF_Authorization=([^;]+)/);
-  return match?.[1] ? decodeURIComponent(match[1]) : null;
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
 }
 
 async function getAccessJwks(
   teamDomain: string,
   forceRefresh: boolean,
-  fetcher: typeof fetch,
-): Promise<Array<JsonWebKey & { kid?: string; alg?: string }>> {
+  fetcher: FetchLike,
+): Promise<{ ok: true; keys: Array<JsonWebKey & { kid?: string; alg?: string }> } | { ok: false; reason: string }> {
   const normDomain = teamDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   const cached = jwksCache.get(normDomain);
   if (!forceRefresh && cached && Date.now() - cached.fetchedAt < JWKS_TTL_MS) {
-    return cached.keys;
+    return { ok: true, keys: cached.keys };
   }
 
-  const resp = await fetcher(`https://${normDomain}/cdn-cgi/access/certs`, {
-    method: "GET",
-    redirect: "error",
-    headers: { Accept: "application/json" },
-  });
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch Cloudflare Access JWKS (${resp.status})`);
+  const fetched = await safeFetchNoRedirect(
+    `https://${normDomain}/cdn-cgi/access/certs`,
+    { method: "GET", headers: { Accept: "application/json" } },
+    fetcher,
+  );
+  if (!fetched.ok) {
+    return { ok: false, reason: `jwks_fetch_${fetched.reason}` };
   }
-  const data = (await resp.json()) as { keys?: Array<JsonWebKey & { kid?: string; alg?: string }> };
-  const keys = data.keys ?? [];
+  if (!fetched.response.ok) {
+    return { ok: false, reason: `jwks_http_${fetched.response.status}` };
+  }
+
+  let data: { keys?: Array<JsonWebKey & { kid?: string; alg?: string }> } | null = null;
+  try {
+    data = (await fetched.response.json()) as { keys?: Array<JsonWebKey & { kid?: string; alg?: string }> };
+  } catch {
+    return { ok: false, reason: "jwks_invalid_json" };
+  }
+
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
   jwksCache.set(normDomain, { keys, fetchedAt: Date.now() });
-  return keys;
+  return { ok: true, keys };
 }
 
 export async function verifyCfAccessJwt(
   token: string,
   env: Pick<Env, "CF_ACCESS_TEAM_DOMAIN" | "CF_ACCESS_AUD">,
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<{ valid: true; identity: CfAccessIdentity } | { valid: false; reason: string }> {
   const teamDomain = env.CF_ACCESS_TEAM_DOMAIN?.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
@@ -96,11 +112,14 @@ export async function verifyCfAccessJwt(
     return { valid: false, reason: `unsupported_alg_${header.alg ?? "none"}` };
   }
 
-  let keys = await getAccessJwks(teamDomain, false, fetcher);
-  let jwk = header.kid ? keys.find((k) => k.kid === header.kid) : keys[0];
+  let jwksRes = await getAccessJwks(teamDomain, false, fetcher);
+  if (!jwksRes.ok) return { valid: false, reason: jwksRes.reason };
+
+  let jwk = header.kid ? jwksRes.keys.find((k) => k.kid === header.kid) : jwksRes.keys[0];
   if (!jwk && header.kid) {
-    keys = await getAccessJwks(teamDomain, true, fetcher);
-    jwk = keys.find((k) => k.kid === header.kid);
+    jwksRes = await getAccessJwks(teamDomain, true, fetcher);
+    if (!jwksRes.ok) return { valid: false, reason: jwksRes.reason };
+    jwk = jwksRes.keys.find((k) => k.kid === header.kid);
   }
   if (!jwk) return { valid: false, reason: "unknown_kid" };
 

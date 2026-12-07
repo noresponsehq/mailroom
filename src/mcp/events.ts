@@ -1,3 +1,4 @@
+import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 import { appError, err, ok, type AppError, type Result } from "../result.js";
 import { hmacSignHex, randomId, sha256Hex } from "../security/crypto.js";
 import { validateWebhookUrl } from "../wake/dispatcher.js";
@@ -58,7 +59,7 @@ export async function unsubscribeMcpEvents(
 export async function fanoutMcpEvent(
   env: Env,
   event: { type: string; project: string; thread_id?: string; message_id?: string; summary?: string },
-  fetcher: typeof fetch = fetch,
+  fetcher: FetchLike = defaultFetch,
 ): Promise<Array<{ subscription_id: string; status: string }>> {
   const subs = await env.MAILROOM_DB.prepare(
     "SELECT * FROM mcp_event_subscriptions WHERE active = 1 AND (project_filter IS NULL OR project_filter = ?1)",
@@ -82,18 +83,24 @@ export async function fanoutMcpEvent(
     const payload = JSON.stringify({ eventId, ...event });
     const sig = await hmacSignHex(env.HMAC_SECRET, `${eventId}.${ts}.${payload}`);
 
-    const resp = await fetcher(urlCheck.value.toString(), {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        "webhook-id": eventId,
-        "webhook-timestamp": ts,
-        "webhook-signature": `v1,${sig}`,
+    const fetched = await safeFetchNoRedirect(
+      urlCheck.value.toString(),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "webhook-id": eventId,
+          "webhook-timestamp": ts,
+          "webhook-signature": `v1,${sig}`,
+        },
+        body: payload,
       },
-      body: payload,
+      fetcher,
+    );
+    results.push({
+      subscription_id: sub.id,
+      status: !fetched.ok ? `blocked_${fetched.reason}` : fetched.response.ok ? "delivered" : `http_${fetched.response.status}`,
     });
-    results.push({ subscription_id: sub.id, status: resp.ok ? "delivered" : `http_${resp.status}` });
   }
   return results;
 }

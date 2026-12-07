@@ -35,8 +35,20 @@ import {
 const MAX_INLINE_ATTACH_BYTES = 15 * 1024 * 1024;
 const MAX_INLINE_ATTACH_COUNT = 32;
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+function logWorkerError(handler: string, err: unknown, extra: Record<string, unknown> = {}): void {
+  const e = err instanceof Error ? err : new Error(String(err));
+  console.error(JSON.stringify({
+    level: "error",
+    service: "mailroom",
+    handler,
+    error_name: e.name,
+    error_message: e.message,
+    stack: e.stack,
+    ...extra,
+  }));
+}
+
+async function handleFetchInternal(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -163,10 +175,29 @@ export default {
     }
 
     return new Response("Not Found", { status: 404 });
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      return await handleFetchInternal(request, env);
+    } catch (err) {
+      const url = new URL(request.url);
+      logWorkerError("fetch", err, { method: request.method, path: url.pathname });
+      return Response.json(
+        { error: "internal_error", message: "An unexpected error occurred. Check Workers Logs for details." },
+        { status: 500 },
+      );
+    }
   },
 
   async email(message: { from: string; to: string; raw: ReadableStream<Uint8Array>; rawSize?: number }, env: Env): Promise<void> {
-    await handleInboundEmail(env, message);
+    try {
+      await handleInboundEmail(env, message);
+    } catch (err) {
+      logWorkerError("email", err, { from: message.from, to: message.to });
+      throw err;
+    }
   },
 
   async queue(batch: MessageBatch<QueuePointerPayload>, env: Env): Promise<void> {
@@ -179,7 +210,8 @@ export default {
           await processWakeJob(env, payload);
         }
         msg.ack();
-      } catch {
+      } catch (err) {
+        logWorkerError("queue", err, { kind: payload?.kind, idempotency_key: payload?.idempotency_key });
         msg.retry();
       }
     }
@@ -187,11 +219,15 @@ export default {
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     const now = Date.now();
-    await Promise.all([
+    try {
+      await Promise.all([
       reapExpiredTasksAndLeases(env.MAILROOM_DB, now),
       resolveExpiredRfcs(env.MAILROOM_DB, now),
       triggerP0Fallbacks(env, now),
-    ]);
+      ]);
+    } catch (err) {
+      logWorkerError("scheduled", err);
+    }
   },
 };
 
@@ -314,7 +350,12 @@ async function handleGitHubWebhook(request: Request, env: Env): Promise<Response
   }
 
   const event = request.headers.get("x-github-event") ?? "";
-  const body = JSON.parse(rawBody || "{}") as Record<string, unknown>;
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(rawBody || "{}") as Record<string, unknown>;
+  } catch {
+    return Response.json({ error: "invalid_json" }, { status: 400 });
+  }
 
   if (event === "check_run" || event === "workflow_run") {
     const run = (body.check_run ?? body.workflow_run ?? {}) as Record<string, unknown>;
