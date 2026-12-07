@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Build Worker & CLI bundles
+        run: npm run build
+
+      - name: Run end-to-end verification
+        run: node scripts/verify-all.mjs
+
+      - name: Public repo secret & PII hygiene check
+        run: |
+          if git grep -nE 'github_pat_|ghp_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY' -- ':!.github/workflows/ci.yml'; then
+            echo "Potential secret detected in repository!"
+            exit 1
+          fi
