@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1280" viewBox="0 0 1280 1280" role="img" aria-label="NoResponse Mailroom">
+<title>NoResponse Mailroom</title>
+<g fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 328 406 H 952" />
+  <path d="M 328 874 H 952" />
+  <path d="M 328 406 V 874" />
+  <path d="M 952 406 V 874" />
+  <path d="M 328 406 L 640 718 L 952 406" />
+</g>
+<g fill="#FFFFFF">
+  <circle cx="328" cy="406" r="48" />
+  <circle cx="484" cy="406" r="48" />
+  <circle cx="640" cy="406" r="48" />
+  <circle cx="796" cy="406" r="48" />
+  <circle cx="952" cy="406" r="48" />
+  <circle cx="328" cy="562" r="48" />
+  <circle cx="484" cy="562" r="48" />
+  <circle cx="796" cy="562" r="48" />
+  <circle cx="952" cy="562" r="48" />
+  <circle cx="328" cy="718" r="48" />
+  <circle cx="640" cy="718" r="48" />
+  <circle cx="952" cy="718" r="48" />
+  <circle cx="328" cy="874" r="48" />
+  <circle cx="484" cy="874" r="48" />
+  <circle cx="640" cy="874" r="48" />
+  <circle cx="796" cy="874" r="48" />
+  <circle cx="952" cy="874" r="48" />
+</g>
+</svg>
