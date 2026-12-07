@@ -31,7 +31,8 @@ export interface AgentRecord {
   cooldown_until: number;
   cursor_seq: number;
   created_at: number;
-  /** bound: owns a distinct identity; unbound: auto-created, must call register_agent;
+  /** bound: owns a distinct identity (picked or created by the owner at sign-in);
+   *  unbound: placeholder from the retired self-registration flow (cannot act; owner reconnects);
    *  owner_console: the human owner's browser session (read-only);
    *  legacy_owner: pre-0003 record that carried the owner's email (read-only). */
   identity_status?: IdentityStatus;

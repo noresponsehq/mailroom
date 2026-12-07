@@ -3,6 +3,7 @@ import worker from "../src/index.js";
 import { sha256Base64Url } from "../src/security/crypto.js";
 import { BOARD_HTML, BOARD_RESOURCE_URI } from "../src/ui/board.js";
 import { createTestEnv } from "./helpers/mock-env.js";
+import { submitPicker } from "./helpers/oauth.js";
 
 describe("03. Unified OAuth 2.1 + Dual-Dialect MCP + SEP-1865 Board", () => {
   it("completes OAuth 2.1 DCR + PKCE S256 + RFC 9207 iss + loopback port-agnostic redirect", async () => {
@@ -38,8 +39,11 @@ describe("03. Unified OAuth 2.1 + Dual-Dialect MCP + SEP-1865 Board", () => {
       ),
       env,
     );
-    expect(authRes.status).toBe(302);
-    const loc = new URL(authRes.headers.get("location")!);
+    // The owner is asked which agent is connecting; the connection is bound to the one they pick.
+    expect(authRes.status).toBe(200);
+    const picked = await submitPicker(env, "https://mcp.example.com", await authRes.text(), { agent: "agent_default" });
+    expect(picked.status).toBe(303);
+    const loc = new URL(picked.headers.get("location")!);
     expect(loc.searchParams.get("iss")).toBe("https://mcp.example.com");
     const code = loc.searchParams.get("code")!;
 

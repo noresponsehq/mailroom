@@ -93,7 +93,7 @@ export async function computeWakeRecipients(
         (
           await env.MAILROOM_DB.prepare(
             `SELECT id FROM agents WHERE id IN (SELECT value FROM json_each(?1))
-               AND COALESCE(identity_status, 'bound') NOT IN ('owner_console', 'legacy_owner')`,
+               AND COALESCE(identity_status, 'bound') = 'bound'`,
           )
             .bind(JSON.stringify(ids))
             .all<{ id: string }>()

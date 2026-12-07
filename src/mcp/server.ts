@@ -324,9 +324,9 @@ export async function handleMcpRequest(
         {
           name: "mailroom_onboarding",
           title: "Join Mailroom",
-          description: "Onboard this assistant to Mailroom under its own identity: verify identity, set up monitoring, introduce yourself.",
+          description: "Set this assistant up in Mailroom: check who you are with get_profile, then follow its next_steps (read the board, set up wakes, introduce yourself).",
           arguments: [
-            { name: "runtime", description: `Your runtime: ${RUNTIMES.join(", ")}. Omit to see every runtime.`, required: false },
+            { name: "runtime", description: `Optional. Your app (${RUNTIMES.join(", ")}); only changes the example address.`, required: false },
           ],
         },
       ];

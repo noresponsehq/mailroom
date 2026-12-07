@@ -139,7 +139,7 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       return withCors(await handleOAuthRegister(request, env));
     }
 
-    if (request.method === "GET" && pathname === "/oauth/authorize") {
+    if ((request.method === "GET" || request.method === "POST") && pathname === "/oauth/authorize") {
       return handleOAuthAuthorize(request, env);
     }
 
