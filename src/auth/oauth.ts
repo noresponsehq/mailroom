@@ -1,3 +1,4 @@
+import { extractCfAccessJwt, verifyCfAccessJwt } from "./cf-access.js";
 import { fetchCimdDocument, verifyClientAssertionJwt, verifyClientSecret } from "./cimd.js";
 import { hmacSignHex, randomId, sha256Base64Url, sha256Hex } from "../security/crypto.js";
 import type { AgentRecord, AuthContext, Env } from "../types.js";
@@ -120,6 +121,32 @@ export async function handleOAuthAuthorize(
   const resource = url.searchParams.get("resource") ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`;
   const scope = url.searchParams.get("scope") ?? "mailroom:read mailroom:write";
   const agentId = url.searchParams.get("agent_id") ?? "agent_default";
+
+  if (env.CF_ACCESS_REQUIRED !== "false") {
+    if (!env.CF_ACCESS_TEAM_DOMAIN || !env.CF_ACCESS_AUD) {
+      return Response.json(
+        {
+          error: "server_error",
+          error_description: "Cloudflare Access is required by default. Configure CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD (or set CF_ACCESS_REQUIRED=false for local dev).",
+        },
+        { status: 503 },
+      );
+    }
+    const cfJwt = extractCfAccessJwt(request);
+    if (!cfJwt) {
+      return Response.json(
+        { error: "access_denied", error_description: "Missing Cf-Access-Jwt-Assertion header from Cloudflare Access" },
+        { status: 403 },
+      );
+    }
+    const check = await verifyCfAccessJwt(cfJwt, env, fetcher);
+    if (!check.valid) {
+      return Response.json(
+        { error: "access_denied", error_description: `Cloudflare Access JWT rejected: ${check.reason}` },
+        { status: 403 },
+      );
+    }
+  }
 
   if (!clientId || !redirectUri || !codeChallenge || codeMethod !== "S256") {
     return Response.json({ error: "invalid_request" }, { status: 400 });
@@ -298,13 +325,33 @@ export async function handleOAuthToken(
   });
 }
 
-export async function authenticateRequest(request: Request, env: Env): Promise<AuthContext | null> {
+export async function authenticateRequest(
+  request: Request,
+  env: Env,
+  fetcher: typeof fetch = fetch,
+): Promise<AuthContext | null> {
+  const sessionHeader = request.headers.get("mcp-session-id") ?? request.headers.get("x-mailroom-session");
+  const cfJwt = extractCfAccessJwt(request);
+  if (cfJwt && env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD) {
+    const cfCheck = await verifyCfAccessJwt(cfJwt, env, fetcher);
+    if (cfCheck.valid && cfCheck.identity.email) {
+      const agent = await ensureAgentExists(env.MAILROOM_DB, {
+        id: `cf_${cfCheck.identity.sub || cfCheck.identity.email}`,
+        email: cfCheck.identity.email,
+        name: cfCheck.identity.email.split("@")[0] || "Access User",
+        lab: "cloudflare_access",
+        rhythm: "cloud_async",
+        min_integrity: 2,
+      });
+      const sessionId = sessionHeader ?? (await mintStatelessSessionId(env, agent.id));
+      return { agent, session_id: sessionId, scope: "mailroom:read mailroom:write mailroom:admin", auth_method: "oauth" };
+    }
+  }
+
   const auth = request.headers.get("authorization") ?? "";
   if (!auth.toLowerCase().startsWith("bearer ")) return null;
   const token = auth.slice(7).trim();
   if (!token) return null;
-
-  const sessionHeader = request.headers.get("mcp-session-id") ?? request.headers.get("x-mailroom-session");
 
   if (env.BEARER_TOKENS_JSON) {
     try {

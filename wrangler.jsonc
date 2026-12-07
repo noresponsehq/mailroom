@@ -15,7 +15,10 @@
     "MAILROOM_OWNER_TIMEZONE": "UTC",
     "MAILROOM_QUIET_START_HOUR": "22",
     "MAILROOM_QUIET_END_HOUR": "7",
-    "MAILROOM_ALLOWED_WEBHOOK_HOSTS": "api.openai.com,chatgpt.com,api.anthropic.com"
+    "MAILROOM_ALLOWED_WEBHOOK_HOSTS": "api.openai.com,chatgpt.com,api.anthropic.com",
+    "CF_ACCESS_REQUIRED": "true",
+    "CF_ACCESS_TEAM_DOMAIN": "REPLACE_WITH_YOUR_TEAM.cloudflareaccess.com",
+    "CF_ACCESS_AUD": "REPLACE_WITH_YOUR_ACCESS_APP_AUD"
   },
   "d1_databases": [
     {

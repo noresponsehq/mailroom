@@ -69,10 +69,27 @@ async function main(): Promise<void> {
         ruleCreated = cr.success;
       }
       let destResult: unknown = null;
+      let accessApp: unknown = null;
       if (owner && cfAccount) {
         destResult = await cfApi(cfToken, "POST", `/accounts/${cfAccount}/email/routing/addresses`, { email: owner });
+        const appRes = await cfApi(cfToken, "POST", `/accounts/${cfAccount}/access/apps`, {
+          name: "Mailroom OAuth Gate",
+          domain: `mcp.${domain}/oauth/authorize`,
+          type: "self_hosted",
+          session_duration: "24h",
+        });
+        const appId = (appRes.result as { id?: string; aud?: string } | undefined)?.id;
+        if (appId) {
+          await cfApi(cfToken, "POST", `/accounts/${cfAccount}/access/apps/${appId}/policies`, {
+            name: "Allow Mailroom Owner",
+            decision: "allow",
+            precedence: 1,
+            include: [{ email: { email: owner } }],
+          });
+        }
+        accessApp = { id: appId, aud: (appRes.result as { aud?: string } | undefined)?.aud };
       }
-      console.log(JSON.stringify({ domain, email_routing: subRes.success, agents_rule_created: ruleCreated, destination: destResult }, null, 2));
+      console.log(JSON.stringify({ domain, email_routing: subRes.success, agents_rule_created: ruleCreated, destination: destResult, cf_access_app: accessApp }, null, 2));
       return;
     }
 

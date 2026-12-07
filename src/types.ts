@@ -194,6 +194,9 @@ export interface Env {
   MAILROOM_QUIET_END_HOUR?: string;
   MAILROOM_ALLOWED_WEBHOOK_HOSTS?: string;
   MAILROOM_GEMINI_WAKE_TO?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_AUD?: string;
+  CF_ACCESS_REQUIRED?: string;
 
   HMAC_SECRET: string;
   BEARER_TOKENS_JSON?: string;

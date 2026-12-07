@@ -197,6 +197,7 @@ export async function createTestEnv(overrides: Partial<Env> = {}): Promise<TestH
     MAILROOM_QUIET_START_HOUR: "22",
     MAILROOM_QUIET_END_HOUR: "7",
     MAILROOM_ALLOWED_WEBHOOK_HOSTS: "api.openai.com,chatgpt.com,api.anthropic.com",
+    CF_ACCESS_REQUIRED: "false",
     HMAC_SECRET: "test-hmac-secret-0123456789abcdef0123456789abcdef",
     GITHUB_WEBHOOK_SECRET: "test-gh-secret",
     BEARER_TOKENS_JSON: JSON.stringify({
