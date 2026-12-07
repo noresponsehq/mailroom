@@ -33,7 +33,7 @@
   ],
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250408.0",
-    "@types/node": "^18.19.86",
+    "@types/node": "^26.6.11",
     "@types/sql.js": "^1.16.1",
     "esbuild": "^0.25.2",
     "sql.js": "^1.17.0",
