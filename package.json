@@ -36,7 +36,7 @@
     "@cloudflare/workers-types": "^4.20250408.0",
     "@types/node": "^18.19.86",
     "@types/sql.js": "^1.16.1",
-    "esbuild": "^0.25.2",
+    "esbuild": "^0.28.2",
     "sql.js": "^1.17.0",
     "typescript": "^7.0.2",
     "vitest": "^2.1.9"
