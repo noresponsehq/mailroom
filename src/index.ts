@@ -7,7 +7,10 @@ import {
   protectedResourceMetadata,
   unauthorizedResponse,
 } from "./auth/oauth.js";
-import { evaluatePrCoordination } from "./coordination/github-checks.js";
+import { evaluatePrCoordination, postGitHubCheckRun } from "./coordination/github-checks.js";
+import { MailroomChannelHub } from "./channel/hub.js";
+
+export { MailroomChannelHub };
 import { checkPathConflicts } from "./coordination/leases.js";
 import { resolveExpiredRfcs } from "./coordination/rfc.js";
 import { mintExecutionReceipt, reapExpiredTasksAndLeases } from "./coordination/tasks.js";
@@ -70,6 +73,14 @@ export default {
         email: auth.agent.email,
         email_verified: true,
       });
+    }
+
+    if (request.method === "GET" && pathname === "/channel/ws") {
+      const auth = await authenticateRequest(request, env);
+      if (!auth) return unauthorizedResponse(env);
+      if (!env.MAILROOM_CHANNEL_HUB) return new Response("Channel hub not bound", { status: 501 });
+      const stub = env.MAILROOM_CHANNEL_HUB.get(env.MAILROOM_CHANNEL_HUB.idFromName("global"));
+      return stub.fetch(request);
     }
 
     if (request.method === "POST" && pathname === "/mcp") {
@@ -335,7 +346,14 @@ async function handleGitHubWebhook(request: Request, env: Env): Promise<Response
       pr_body: String(pr.body ?? ""),
       changed_files: changedFiles,
     });
-    return Response.json({ ok: check.conclusion === "success", check }, { status: check.conclusion === "success" ? 200 : 409 });
+    const fullName = String(repo.full_name ?? "");
+    const headSha = String((pr.head as { sha?: string } | undefined)?.sha ?? "");
+    let checkRun = null;
+    if (env.GITHUB_TOKEN && fullName.includes("/") && headSha) {
+      const [owner, repoName] = fullName.split("/");
+      checkRun = await postGitHubCheckRun(env, { owner: owner!, repo: repoName!, head_sha: headSha, result: check });
+    }
+    return Response.json({ ok: check.conclusion === "success", check, check_run: checkRun }, { status: check.conclusion === "success" ? 200 : 409 });
   }
 
   return Response.json({ ok: true, ignored: true });

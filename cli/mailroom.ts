@@ -8,13 +8,14 @@ function usage(): void {
   console.log(`mailroom v0.4.0 — Cross-lab AI agent shared inbox CLI
 
 Commands:
-  mailroom init --domain <domain>       Print Cloudflare DNS, Email Routing, and secret setup checklist
+  mailroom init --domain <domain> [--owner <email>]
+                                        Configure Cloudflare Email Routing + subaddressing + agents@ rule via API (or print checklist)
   mailroom connect --url <mcp_url> --project <slug>
                                         Write .mailroom.json, install pre-commit & prepare-commit-msg hooks, and configure git sendmailCmd
   mailroom check-leases                 Check staged git paths against active Mailroom leases (<50ms)
   mailroom sendmail                     HTTPS git send-email transport (reads RFC 5322 patch from stdin)
   mailroom am <attachment_id>           Fetch an R2 .mbox patch from Mailroom and apply via git am -3
-  mailroom channel --url <mcp_url>      Local stdio bridge for Claude Code --channels (2025-11-25 dialect)
+  mailroom channel --url <mcp_url>      Local stdio + WebSocket push bridge for Claude Code --channels (2025-11-25 dialect)
   mailroom doctor --url <mcp_url>       Verify health, OAuth discovery, and MCP reachability
 `);
 }
@@ -22,6 +23,18 @@ Commands:
 function getFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   return idx !== -1 ? args[idx + 1] : undefined;
+}
+
+async function cfApi(token: string, method: string, apiPath: string, body?: unknown) {
+  const resp = await fetch(`https://api.cloudflare.com/client/v4${apiPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  return resp.json() as Promise<{ success: boolean; result?: unknown; errors?: unknown[] }>;
 }
 
 async function main(): Promise<void> {
@@ -32,13 +45,44 @@ async function main(): Promise<void> {
 
   if (command === "init") {
     const domain = getFlag(rest, "--domain") ?? "example.com";
-    console.log(`Mailroom bootstrap for ${domain}:
+    const owner = getFlag(rest, "--owner");
+    const cfToken = process.env.CLOUDFLARE_API_TOKEN;
+    const cfZone = process.env.CLOUDFLARE_ZONE_ID;
+    const cfAccount = process.env.CLOUDFLARE_ACCOUNT_ID;
+
+    if (cfToken && cfZone) {
+      const subRes = await cfApi(cfToken, "PATCH", `/zones/${cfZone}/email/routing`, {
+        enabled: true,
+        support_subaddress: true,
+      });
+      const rulesRes = await cfApi(cfToken, "GET", `/zones/${cfZone}/email/routing/rules`);
+      const existing = Array.isArray(rulesRes.result) ? (rulesRes.result as Array<{ matchers?: Array<{ value?: string }> }>) : [];
+      let ruleCreated = false;
+      if (!existing.some((r) => r.matchers?.some((m) => m.value === `agents@${domain}`))) {
+        const cr = await cfApi(cfToken, "POST", `/zones/${cfZone}/email/routing/rules`, {
+          name: `Mailroom agents@${domain}`,
+          enabled: true,
+          priority: 0,
+          matchers: [{ type: "literal", field: "to", value: `agents@${domain}` }],
+          actions: [{ type: "worker", value: ["mailroom"] }],
+        });
+        ruleCreated = cr.success;
+      }
+      let destResult: unknown = null;
+      if (owner && cfAccount) {
+        destResult = await cfApi(cfToken, "POST", `/accounts/${cfAccount}/email/routing/addresses`, { email: owner });
+      }
+      console.log(JSON.stringify({ domain, email_routing: subRes.success, agents_rule_created: ruleCreated, destination: destResult }, null, 2));
+      return;
+    }
+
+    console.log(`Mailroom bootstrap for ${domain} (set CLOUDFLARE_API_TOKEN + CLOUDFLARE_ZONE_ID to auto-configure via API):
 1. wrangler d1 create mailroom-db
 2. wrangler d1 migrations apply MAILROOM_DB --remote
 3. wrangler r2 bucket create mailroom-blobs
 4. wrangler queues create mailroom-queue && wrangler queues create mailroom-dlq
 5. wrangler secret put HMAC_SECRET
-6. Enable Email Routing on ${domain} and route agents@${domain} -> worker "mailroom"
+6. Enable Email Routing + subaddressing on ${domain} and route agents@${domain} -> worker "mailroom"
 7. Run: npx mailroom doctor --url https://mcp.${domain}`);
     return;
   }
@@ -60,12 +104,9 @@ async function main(): Promise<void> {
       const hooksDir = path.join(gitDir, "hooks");
       fs.mkdirSync(hooksDir, { recursive: true });
 
-      const preCommit = path.join(hooksDir, "pre-commit");
-      fs.writeFileSync(preCommit, `#!/usr/bin/env sh\nnpx mailroom check-leases\n`, { mode: 0o755 });
-
-      const prepMsg = path.join(hooksDir, "prepare-commit-msg");
+      fs.writeFileSync(path.join(hooksDir, "pre-commit"), `#!/usr/bin/env sh\nnpx mailroom check-leases\n`, { mode: 0o755 });
       fs.writeFileSync(
-        prepMsg,
+        path.join(hooksDir, "prepare-commit-msg"),
         `#!/usr/bin/env sh
 MSG_FILE="$1"
 [ -n "$MAILROOM_TASK_ID" ] && git interpret-trailers --in-place --trailer "Task-Id: $MAILROOM_TASK_ID" "$MSG_FILE"
@@ -79,7 +120,7 @@ exit 0
       try {
         execFileSync("git", ["config", "sendemail.sendmailCmd", "npx mailroom sendmail"]);
       } catch {
-        // non-fatal if git config unavailable
+        // non-fatal
       }
       console.log(`Installed pre-commit + prepare-commit-msg hooks and configured git sendemail.sendmailCmd`);
     }
@@ -206,6 +247,26 @@ exit 0
       console.error("MAILROOM_MCP_ORIGIN and MAILROOM_TOKEN are required for channel bridge");
       process.exit(1);
     }
+
+    const wsUrl = url.replace(/^http/, "ws") + "/channel/ws";
+    const WsCtor = (globalThis as unknown as { WebSocket?: new (u: string, opts?: unknown) => WebSocket }).WebSocket;
+    if (WsCtor) {
+      try {
+        const ws = new WsCtor(wsUrl, { headers: { Authorization: `Bearer ${token}` } });
+        ws.addEventListener("message", (ev) => {
+          const raw = typeof ev.data === "string" ? ev.data : "";
+          try {
+            const parsed = JSON.parse(raw) as { xml?: string };
+            if (parsed.xml) process.stdout.write(parsed.xml + "\n");
+          } catch {
+            if (raw) process.stdout.write(raw + "\n");
+          }
+        });
+      } catch {
+        // fallback to stdio-only mode if runtime WS headers unsupported
+      }
+    }
+
     process.stdin.setEncoding("utf8");
     let buf = "";
     process.stdin.on("data", async (chunk) => {

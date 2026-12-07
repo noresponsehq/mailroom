@@ -199,6 +199,8 @@ export interface Env {
   BEARER_TOKENS_JSON?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   ANTHROPIC_API_KEY?: string;
+  GITHUB_TOKEN?: string;
+  MAILROOM_CHANNEL_HUB?: DurableObjectNamespace;
 }
 
 export interface AuthContext {

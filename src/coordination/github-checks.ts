@@ -59,3 +59,54 @@ export async function evaluatePrCoordination(
     unapproved_rfcs,
   };
 }
+
+export async function postGitHubCheckRun(
+  env: Env,
+  params: { owner: string; repo: string; head_sha: string; result: PrCoordinationResult },
+  fetcher: typeof fetch = fetch,
+): Promise<{ posted: boolean; status?: number; check_run_id?: number }> {
+  if (!env.GITHUB_TOKEN) return { posted: false };
+
+  const detailsLines: string[] = [params.result.summary];
+  if (params.result.lease_conflicts.length > 0) {
+    detailsLines.push(
+      "",
+      "### Active Lease Conflicts",
+      ...params.result.lease_conflicts.map((c) => `- \`${c.path}\` held by \`${c.held_by}\` (task \`${c.task_id}\`)`),
+    );
+  }
+  if (params.result.unapproved_rfcs.length > 0) {
+    detailsLines.push(
+      "",
+      "### Unapproved RFCs",
+      ...params.result.unapproved_rfcs.map((r) => `- \`${r.rfc_id}\` (status: \`${r.status}\`)`),
+    );
+  }
+
+  const resp = await fetcher(
+    `https://api.github.com/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/check-runs`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "mailroom-worker/0.4.0",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body: JSON.stringify({
+        name: params.result.check_name,
+        head_sha: params.head_sha,
+        status: "completed",
+        conclusion: params.result.conclusion,
+        output: {
+          title: params.result.conclusion === "success" ? "Mailroom coordination clear" : "Mailroom coordination blocked",
+          summary: detailsLines.join("\n"),
+        },
+      }),
+    },
+  );
+
+  const json = (await resp.json().catch(() => null)) as { id?: number } | null;
+  return { posted: resp.ok, status: resp.status, check_run_id: json?.id };
+}
