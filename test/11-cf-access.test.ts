@@ -122,6 +122,16 @@ describe("11. Default Fail-Closed Cloudflare Access Protection", () => {
       env,
       mockFetch,
     );
-    expect(directAuth?.agent.email).toBe("owner@example.com");
+    // A Cloudflare Access browser session is the owner's read-only console, never an agent with the owner's email.
+    expect(directAuth?.agent.email).toBe("owner-console@example.com");
+    expect(directAuth?.agent.identity_status).toBe("owner_console");
+
+    // The authorization above created a separate, unbound agent for the connector (not the owner).
+    const created = await env.MAILROOM_DB.prepare("SELECT * FROM agents WHERE authorized_by = ?1 AND id != 'owner_console'")
+      .bind("owner@example.com")
+      .all<{ email: string; identity_status: string }>();
+    expect(created.results.length).toBe(1);
+    expect(created.results[0]!.email).not.toBe("owner@example.com");
+    expect(created.results[0]!.identity_status).toBe("unbound");
   });
 });

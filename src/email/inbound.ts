@@ -3,6 +3,7 @@ import { parseRawHeaders, verifyHumanOverseerRaw } from "../security/auth-result
 import { defangTaintedText, stripHtmlToPlaintext } from "../security/sanitizer.js";
 import { INTEGRITY, type Env, type IntegrityLevel, type ThreadRecord } from "../types.js";
 import { formatAngleId, normalizeCanonicalSubject } from "./threading.js";
+import { computeWakeRecipients, enqueueWakes, type WakeRecipient } from "../wake/routing.js";
 
 const INLINE_PARSE_LIMIT_BYTES = 32 * 1024;
 const D1_PREVIEW_LIMIT = 8000;
@@ -17,6 +18,7 @@ export interface InboundEmailInput {
 export interface InboundEmailResult {
   action: "stored" | "sealed_rfc_vote" | "approved_proposal" | "yielded_task";
   thread_id?: string;
+  woken?: WakeRecipient[];
   message_id?: string;
   integrity_floor: IntegrityLevel;
   r2_eml_key: string;
@@ -298,11 +300,28 @@ export async function handleInboundEmail(
     });
   }
 
+  // Wake the agent the mail was addressed to (`<agent>@domain`) and every agent already in the thread.
+  // Untrusted external mail is still enqueued, but dispatchAgentWake suppresses it below min_integrity.
+  const baseLocal = (input.to.split("@")[0] ?? "").split("+")[0]!.toLowerCase();
+  const directAgent = baseLocal
+    ? await env.MAILROOM_DB.prepare("SELECT id FROM agents WHERE lower(email) = ?1")
+        .bind(`${baseLocal}@${env.MAILROOM_DOMAIN}`.toLowerCase())
+        .first<{ id: string }>()
+    : null;
+  const { recipients } = await computeWakeRecipients(env, {
+    threadId,
+    senderAgentId: null,
+    directAgentIds: directAgent ? [directAgent.id] : [],
+    bodyText: integrity >= INTEGRITY.INTERNAL_CLEAN ? sanitizedPreview : undefined,
+  });
+  await enqueueWakes(env, { messageId: msgId, threadId, recipients });
+
   return {
     action: "stored",
     thread_id: threadId,
     message_id: msgId,
     integrity_floor: integrity,
     r2_eml_key: r2Key,
+    woken: recipients,
   };
 }

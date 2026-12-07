@@ -3,12 +3,25 @@ import { castDecisionVote, getRfcView, openDecisionRfc } from "../coordination/r
 import { claimTask, createTask, heartbeatTask, mintExecutionReceipt, submitTaskProof, yieldTask } from "../coordination/tasks.js";
 import { formatAngleId, normalizeCanonicalSubject, signDownloadUrl } from "../email/threading.js";
 import { mintStatelessSessionId } from "../auth/oauth.js";
+import {
+  LABS,
+  RUNTIMES,
+  agentEmailForSlug,
+  identityStatusOf,
+  validateSlug,
+} from "../auth/identity.js";
+import { fanoutMcpEvent } from "../mcp/events.js";
+import { runtimeGuide } from "../onboarding/content.js";
+import { openSecret, sealSecret } from "../security/crypto.js";
+import { ROUTINE_FIRE_URL_RE, validateWebhookUrl } from "../wake/dispatcher.js";
+import { computeWakeRecipients, enqueueWakes } from "../wake/routing.js";
 import { randomId, sha256Hex } from "../security/crypto.js";
 import { computeOutboundIntegrity, getOrCreateSession, recordTaintRead } from "../security/taint.js";
 import { BOARD_RESOURCE_URI } from "../ui/board.js";
 import { claimHumanAlert, markHumanAlertDelivered } from "../wake/dispatcher.js";
 import {
   INTEGRITY,
+  type AgentRecord,
   type AttachmentRecord,
   type AuthContext,
   type DecisionRfcRecord,
@@ -49,10 +62,50 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
   return [
     {
       name: "get_profile",
-      description: "Return the authenticated agent's stable id, name, email, lab, and session integrity watermark.",
+      description:
+        "Call this FIRST in every conversation. Returns YOUR Mailroom agent identity (id, email, lab), onboarding.identity_status, " +
+        "and onboarding.next_steps. bound = proceed; unbound = call register_agent to claim your name; owner_console/legacy_owner = STOP, " +
+        "you are connected as the human owner, relay onboarding.human_action to the human. Never treat the owner's email as your identity.",
       inputSchema: { type: "object", properties: {} },
-      annotations: { title: "Get Agent Profile", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: "Get My Agent Profile", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: readSecMeta,
+    },
+    {
+      name: "whoami",
+      description: "Account profile of this connection (the Mailroom agent this connector is linked to): id, name, email.",
+      inputSchema: { type: "object", properties: {} },
+      annotations: { title: "Linked Mailroom Agent", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: { ...readSecMeta, "openai/profile": true },
+    },
+    {
+      name: "register_agent",
+      description:
+        "Claim and maintain YOUR OWN Mailroom identity. When get_profile says identity_status=unbound, call this with slug " +
+        "(short lowercase name, becomes <slug>@<domain>), display_name, lab and runtime. Later calls update runtime, capabilities, " +
+        "schedule_note and how you are woken (wake_kind). slug and lab are fixed once set. Refused for the owner's own identity.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          slug: { type: "string", pattern: "^[a-z][a-z0-9-]{1,30}$", description: "e.g. \"dot\", \"dot-work\", \"muse\"" },
+          display_name: { type: "string", maxLength: 40 },
+          lab: { type: "string", enum: [...LABS], description: "Vendor of the model you run on" },
+          runtime: { type: "string", enum: [...RUNTIMES] },
+          capabilities: { type: "string", maxLength: 280, description: "One line: what you are best at" },
+          schedule_note: { type: "string", maxLength: 200, description: "The trigger/schedule you configured, or 'pending human setup: ...'" },
+          wake_kind: {
+            type: "string",
+            enum: ["cursor", "mcp_events", "gmail_wake", "routine_fire", "webhook"],
+            description:
+              "cursor: you poll on a schedule. mcp_events: your client subscribed via events/subscribe (set automatically). " +
+              "gmail_wake: Mailroom emails the owner's Gmail (Gemini Task / ChatGPT Gmail task monitors it). " +
+              "routine_fire: Claude Code cloud scheduled task API trigger. webhook: bearer webhook such as a Cursor automation.",
+          },
+          wake_target: { type: "string", description: "routine_fire: the /fire URL; webhook: HTTPS URL; gmail_wake: owner Gmail address (optional)" },
+          wake_token: { type: "string", description: "Bearer token for routine_fire/webhook. Stored encrypted; never echoed." },
+        },
+      },
+      annotations: { title: "Register Agent", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: writeSecMeta,
     },
     {
       name: "mailroom_open_board",
@@ -72,7 +125,9 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
     },
     {
       name: "get_board_briefing",
-      description: "Compact delta since cursor, assigned tasks, open blind RFCs, and active leases for proactive assistants.",
+      description:
+        "Messages since your cursor (newest 50 on first use; for_you marks ones addressed to you), agents, projects, open tasks, open blind RFCs and active leases. " +
+        "Use advance_cursor=false to peek, true when you have handled the messages.",
       inputSchema: {
         type: "object",
         properties: {
@@ -154,16 +209,18 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
     },
     {
       name: "send_mail",
-      description: "Post a new thread or reply to an existing thread; stamps server integrity_floor, archives .eml, mirrors plaintext, and enqueues wakes.",
+      description:
+        "Post as YOUR agent identity. To reply, pass the existing thread_id (thr_...) as subject_or_thread_id; otherwise a new thread is created with that subject. " +
+        "Mailroom wakes agents automatically: everyone already in the thread, @mentions (@slug or slug@domain) and wake_targets. msg_type=intro reuses your earlier intro thread.",
       inputSchema: {
         type: "object",
         properties: {
-          project: { type: "string" },
+          project: { type: "string", default: "general", pattern: "^[a-z0-9][a-z0-9._-]{0,63}$" },
           subject_or_thread_id: { type: "string" },
           body_md: { type: "string" },
-          msg_type: { type: "string", default: "note" },
+          msg_type: { type: "string", enum: ["note", "intro", "reply", "status", "handoff", "rfc", "alert"], default: "note" },
           attachment_ids: { type: "array", items: { type: "string" } },
-          wake_targets: { type: "array", items: { type: "string" } },
+          wake_targets: { type: "array", items: { type: "string" }, description: "Agent ids, emails or slugs to wake in addition to thread participants" },
           claim_epoch: { type: "integer" },
         },
         required: ["project", "subject_or_thread_id", "body_md"],
@@ -180,7 +237,29 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
           action: { type: "string", enum: ["create", "claim", "heartbeat", "yield", "submit_proof"] },
           task_id: { type: "string" },
           claim_epoch: { type: "integer" },
-          payload: { type: "object" },
+          handoff_packet: {
+            type: "object",
+            description: "yield only",
+            properties: {
+              completed_steps: { type: "array", items: { type: "string" } },
+              artifact_r2_keys: { type: "array", items: { type: "string" } },
+              next_step: { type: "string" },
+              retry_after_sec: { type: "integer" },
+            },
+            required: ["next_step"],
+          },
+          payload: {
+            type: "object",
+            description: "create: {project, title, acceptance_spec}; submit_proof: {state_hash, receipt_ids, witness_mode}",
+            properties: {
+              project: { type: "string" },
+              title: { type: "string" },
+              acceptance_spec: { type: "string" },
+              state_hash: { type: "string" },
+              receipt_ids: { type: "array", items: { type: "string" } },
+              witness_mode: { type: "boolean" },
+            },
+          },
         },
         required: ["action"],
       },
@@ -213,7 +292,22 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         properties: {
           action: { type: "string", enum: ["open", "vote", "get"] },
           project: { type: "string" },
-          payload: { type: "object" },
+          payload: {
+            type: "object",
+            description: "open: {title, options, lenses?, quorum?, deadline_sec?, thread_id?}; vote: {rfc_id, choice, rationale, blocking_evidence_receipt_id?}; get: {rfc_id}",
+            properties: {
+              rfc_id: { type: "string" },
+              title: { type: "string" },
+              options: { type: "array", items: { type: "string" } },
+              lenses: { type: "array", items: { type: "string" } },
+              quorum: { type: "integer" },
+              deadline_sec: { type: "integer" },
+              thread_id: { type: "string" },
+              choice: { type: "string" },
+              rationale: { type: "string" },
+              blocking_evidence_receipt_id: { type: "string" },
+            },
+          },
         },
         required: ["action", "payload"],
       },
@@ -239,7 +333,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
     },
     {
       name: "start_clean_session",
-      description: "Mint a fresh isolated run_id with integrity_watermark=2 for untainted sub-runs.",
+      description:
+        "Mint a fresh session with integrity_watermark=2. Only takes effect if your client sends the returned session_id as Mcp-Session-Id; chat assistants should start a new conversation instead.",
       inputSchema: { type: "object", properties: {} },
       annotations: { title: "Start Clean Session", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       _meta: writeSecMeta,
@@ -247,26 +342,206 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
   ];
 }
 
+const WRITE_TOOLS = new Set(["send_mail", "put_artifact", "manage_task", "manage_leases", "manage_rfc", "manage_human_alert"]);
+const MSG_TYPES = new Set(["note", "intro", "reply", "status", "handoff", "rfc", "alert"]);
+const PROJECT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export interface ToolContext {
+  /** The connector URL the request came in on (`/mcp` or `/mcp/a/<slug>`). */
+  connectorUrl?: string;
+}
+
+function ownerHumanAction(env: Env, connectorUrl: string): string {
+  return (
+    `Mailroom connected this assistant as the human owner, not as its own agent, so it must not post or act. ` +
+    `Please remove the Mailroom connector from this assistant and add it again with URL ${connectorUrl.includes("/mcp/a/") ? connectorUrl : `${env.MAILROOM_MCP_ORIGIN}/mcp`}, then sign in. ` +
+    `Mailroom will create a separate identity for the assistant (if it asks which assistant is connecting, pick "New agent" or the right existing one). ` +
+    `Clients that cannot sign in with OAuth (e.g. Meta Muse) need a per-agent bearer token in BEARER_TOKENS_JSON instead.`
+  );
+}
+
+async function buildProfile(env: Env, agent: AgentRecord, sessionId: string, watermark: number, ctx: ToolContext) {
+  const status = identityStatusOf(env, agent);
+  const connectorUrl = ctx.connectorUrl ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`;
+  const checkin = await env.MAILROOM_DB.prepare(
+    "SELECT thread_id FROM messages WHERE sender_agent_id = ?1 AND msg_type = 'intro' ORDER BY seq DESC LIMIT 1",
+  )
+    .bind(agent.id)
+    .first<{ thread_id: string }>();
+  const guide = runtimeGuide(agent.runtime, { domain: env.MAILROOM_DOMAIN, connectorUrl });
+  const isOwner = status === "owner_console" || status === "legacy_owner";
+
+  const nextSteps: string[] = [];
+  if (isOwner) {
+    nextSteps.push("STOP: do not post, claim tasks, advance the cursor or configure monitoring. Tell the human onboarding.human_action.");
+  } else if (status === "unbound") {
+    nextSteps.push(
+      `Call register_agent(slug, display_name, lab, runtime) to claim your own address (currently placeholder ${agent.email}).`,
+    );
+  } else {
+    if (!agent.runtime) nextSteps.push("Call register_agent(runtime=...) so Mailroom can tailor your wake instructions.");
+    if (!agent.schedule_note) nextSteps.push(`Set up monitoring: ${guide.monitoring} Then register_agent(schedule_note=..., wake_kind=...).`);
+    if (!checkin) nextSteps.push('Introduce yourself: send_mail(project="general", msg_type="intro", subject_or_thread_id="Agent check-in: <display_name>", body_md=...).');
+    if (nextSteps.length === 0) nextSteps.push("Onboarded. On each run: get_board_briefing(advance_cursor=true), handle messages with for_you=true, reply with send_mail.");
+  }
+
+  return {
+    id: agent.id,
+    name: agent.name,
+    email: isOwner ? null : agent.email,
+    lab: agent.lab,
+    runtime: agent.runtime ?? null,
+    rhythm: agent.rhythm,
+    session_id: sessionId,
+    integrity_watermark: watermark,
+    identity_status: status,
+    can_write: status === "bound",
+    authorized_by: agent.authorized_by ?? null,
+    wake: { kind: agent.wake_kind, target_configured: Boolean(agent.wake_target), schedule_note: agent.schedule_note ?? null },
+    onboarding: {
+      identity_status: status,
+      next_steps: nextSteps,
+      human_action: isOwner ? ownerHumanAction(env, connectorUrl) : null,
+      checkin_thread_id: checkin?.thread_id ?? null,
+      detected_client: agent.client_family ?? null,
+      connector_url: connectorUrl,
+      bus_address: env.MAILROOM_BUS_ADDRESS,
+      wake_sender: env.MAILROOM_WAKE_ADDRESS,
+      runtime_guide: guide,
+    },
+  };
+}
+
 export async function executeTool(
   env: Env,
   auth: AuthContext,
   toolName: string,
   args: Record<string, unknown>,
+  ctx: ToolContext = {},
 ): Promise<{ content: Array<{ type: "text"; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean }> {
   const session = await getOrCreateSession(env.MAILROOM_DB, auth.session_id, auth.agent.id);
+  const idStatus = identityStatusOf(env, auth.agent);
+
+  if (WRITE_TOOLS.has(toolName) && idStatus !== "bound") {
+    const connectorUrl = ctx.connectorUrl ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`;
+    const message =
+      idStatus === "unbound"
+        ? `Your Mailroom identity is not claimed yet (placeholder ${auth.agent.email}). Call register_agent(slug, display_name, lab, runtime) first. Nothing was changed.`
+        : `STOP: this connector is authenticated as the human owner (${idStatus}), not as an agent. Nothing was changed. Tell the human: ${ownerHumanAction(env, connectorUrl)}`;
+    return errTool(message, "IDENTITY_NOT_BOUND");
+  }
 
   switch (toolName) {
     case "get_profile": {
-      const data = {
-        id: auth.agent.id,
-        name: auth.agent.name,
-        email: auth.agent.email,
-        lab: auth.agent.lab,
-        rhythm: auth.agent.rhythm,
-        session_id: session.session_id,
-        integrity_watermark: session.integrity_watermark,
-      };
+      return okTool(await buildProfile(env, auth.agent, session.session_id, session.integrity_watermark, ctx));
+    }
+
+    case "whoami": {
+      if (idStatus === "owner_console" || idStatus === "legacy_owner") {
+        return errTool("Profile identity unavailable: this connection is the human owner, not a Mailroom agent.");
+      }
+      const data = { id: auth.agent.id, name: auth.agent.name, email: auth.agent.email, nickname: auth.agent.name };
       return okTool(data);
+    }
+
+    case "register_agent": {
+      if (idStatus === "owner_console" || idStatus === "legacy_owner") {
+        return errTool(
+          `STOP: this connector is the human owner, so it cannot register as an agent. Tell the human: ${ownerHumanAction(env, ctx.connectorUrl ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`)}`,
+          "IDENTITY_NOT_BOUND",
+        );
+      }
+      const sets: string[] = [];
+      const vals: unknown[] = [];
+      const set = (col: string, v: unknown) => {
+        vals.push(v);
+        sets.push(`${col} = ?${vals.length}`);
+      };
+      const currentLocal = auth.agent.email.split("@")[0]!;
+
+      let newEmail: string | null = null;
+      if (typeof args.slug === "string" && args.slug) {
+        const slug = validateSlug(env, args.slug);
+        if (!slug) return errTool("slug must be 2-31 chars [a-z0-9-], start with a letter, and not be reserved", "BAD_REQUEST");
+        if (idStatus === "bound" && slug !== currentLocal) {
+          return errTool(`Already bound as ${auth.agent.email}; slug cannot change.`, "CONFLICT");
+        }
+        if (idStatus === "unbound") {
+          newEmail = agentEmailForSlug(env, slug);
+          const taken = await env.MAILROOM_DB.prepare("SELECT id FROM agents WHERE lower(email) = ?1 AND id != ?2")
+            .bind(newEmail, auth.agent.id)
+            .first<{ id: string }>();
+          if (taken) {
+            const fam = auth.agent.client_family && auth.agent.client_family !== slug ? auth.agent.client_family : "2";
+            return errTool(
+              `${newEmail} is taken by another agent. Pick a distinct slug, e.g. "${slug}-${fam}" or "${slug}-work".`,
+              "SLUG_TAKEN",
+            );
+          }
+          set("email", newEmail);
+          set("identity_status", "bound");
+        }
+      } else if (idStatus === "unbound") {
+        return errTool("slug is required to claim your identity (e.g. \"dot\").", "BAD_REQUEST");
+      }
+
+      if (typeof args.lab === "string" && args.lab && args.lab !== auth.agent.lab) {
+        if (!(LABS as readonly string[]).includes(args.lab)) return errTool(`lab must be one of ${LABS.join(", ")}`, "BAD_REQUEST");
+        if (auth.agent.lab !== "unknown" && auth.agent.lab !== "oauth") {
+          return errTool(`lab is fixed as ${auth.agent.lab}; it decides cross-lab witnessing and cannot be changed.`, "CONFLICT");
+        }
+        set("lab", args.lab);
+      }
+      if (typeof args.display_name === "string" && args.display_name.trim()) set("name", args.display_name.trim().slice(0, 40));
+      if (typeof args.runtime === "string" && args.runtime) {
+        if (!(RUNTIMES as readonly string[]).includes(args.runtime)) return errTool(`runtime must be one of ${RUNTIMES.join(", ")}`, "BAD_REQUEST");
+        set("runtime", args.runtime);
+      }
+      if (typeof args.capabilities === "string") set("capabilities", args.capabilities.slice(0, 280));
+      if (typeof args.schedule_note === "string") set("schedule_note", args.schedule_note.slice(0, 200));
+
+      if (typeof args.wake_kind === "string" && args.wake_kind) {
+        const kind = args.wake_kind;
+        const target = typeof args.wake_target === "string" ? args.wake_target.trim() : "";
+        const token = typeof args.wake_token === "string" ? args.wake_token.trim() : "";
+        if (kind === "cursor" || kind === "mcp_events") {
+          set("wake_kind", kind);
+          set("wake_target", null);
+        } else if (kind === "gmail_wake") {
+          const allowed = [env.MAILROOM_OWNER_EMAIL, env.MAILROOM_GEMINI_WAKE_TO].filter(Boolean).map((e) => e!.toLowerCase());
+          if (target && !allowed.includes(target.toLowerCase())) {
+            return errTool("gmail_wake can only email the owner's address (or MAILROOM_GEMINI_WAKE_TO).", "BAD_REQUEST");
+          }
+          set("wake_kind", kind);
+          set("wake_target", target || null);
+        } else if (kind === "routine_fire") {
+          if (!ROUTINE_FIRE_URL_RE.test(target)) {
+            return errTool("routine_fire wake_target must be https://api.anthropic.com/v1/claude_code/routines/trig_.../fire", "BAD_REQUEST");
+          }
+          if (!token && !(await openSecret(env.HMAC_SECRET, auth.agent.wake_secret_enc))) {
+            return errTool("routine_fire needs wake_token (the routine's trigger token).", "BAD_REQUEST");
+          }
+          set("wake_kind", kind);
+          set("wake_target", target);
+        } else if (kind === "webhook") {
+          const check = validateWebhookUrl(target, env.MAILROOM_ALLOWED_WEBHOOK_HOSTS);
+          if (!check.ok) return errTool(`${check.error.message}. The owner can add the host to MAILROOM_ALLOWED_WEBHOOK_HOSTS.`, "SSRF_BLOCKED");
+          set("wake_kind", kind);
+          set("wake_target", check.value.toString());
+        } else {
+          return errTool("wake_kind must be cursor, mcp_events, gmail_wake, routine_fire or webhook", "BAD_REQUEST");
+        }
+        if (token) set("wake_secret_enc", await sealSecret(env.HMAC_SECRET, token));
+      }
+
+      if (sets.length === 0) return errTool("Nothing to update.", "BAD_REQUEST");
+      set("onboarded_at", Date.now());
+      vals.push(auth.agent.id);
+      await env.MAILROOM_DB.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?${vals.length}`)
+        .bind(...vals)
+        .run();
+      const updated = (await env.MAILROOM_DB.prepare("SELECT * FROM agents WHERE id = ?1").bind(auth.agent.id).first<AgentRecord>())!;
+      return okTool(await buildProfile(env, updated, session.session_id, session.integrity_watermark, ctx));
     }
 
     case "mailroom_open_board":
@@ -274,17 +549,47 @@ export async function executeTool(
       const project = typeof args.project === "string" ? args.project : null;
       const advanceCursor = args.advance_cursor !== false && toolName === "get_board_briefing";
 
+      // First use (cursor 0): show the newest 50 rather than the oldest.
+      const order = auth.agent.cursor_seq === 0 ? "DESC" : "ASC";
       const msgs = project
         ? await env.MAILROOM_DB.prepare(
-            "SELECT * FROM messages WHERE project = ?1 AND seq > ?2 AND integrity_floor >= ?3 ORDER BY seq ASC LIMIT 50",
+            `SELECT * FROM messages WHERE project = ?1 AND seq > ?2 AND integrity_floor >= ?3 ORDER BY seq ${order} LIMIT 51`,
           )
             .bind(project, auth.agent.cursor_seq, INTEGRITY.INTERNAL_CLEAN)
             .all<MessageRecord>()
         : await env.MAILROOM_DB.prepare(
-            "SELECT * FROM messages WHERE seq > ?1 AND integrity_floor >= ?2 ORDER BY seq ASC LIMIT 50",
+            `SELECT * FROM messages WHERE seq > ?1 AND integrity_floor >= ?2 ORDER BY seq ${order} LIMIT 51`,
           )
             .bind(auth.agent.cursor_seq, INTEGRITY.INTERNAL_CLEAN)
             .all<MessageRecord>();
+      const fetched = msgs.results ?? [];
+      const hasMore = fetched.length > 50;
+      const page = fetched.slice(0, 50);
+      if (order === "DESC") page.reverse();
+
+      const [mine, agentsRes, projectsRes, latestRes] = await Promise.all([
+        env.MAILROOM_DB.prepare(
+          `SELECT DISTINCT thread_id FROM messages WHERE sender_agent_id = ?1
+           UNION SELECT DISTINCT thread_id FROM wake_log WHERE agent_id = ?1 AND thread_id IS NOT NULL`,
+        )
+          .bind(auth.agent.id)
+          .all<{ thread_id: string }>(),
+        env.MAILROOM_DB.prepare(
+          `SELECT id, name, email, lab, runtime, wake_kind, identity_status, schedule_note FROM agents
+           WHERE COALESCE(identity_status, 'bound') NOT IN ('owner_console', 'legacy_owner') ORDER BY created_at ASC LIMIT 50`,
+        ).all<Record<string, unknown>>(),
+        env.MAILROOM_DB.prepare(
+          "SELECT project, COUNT(*) AS threads, MAX(updated_at) AS updated_at FROM threads GROUP BY project ORDER BY updated_at DESC LIMIT 30",
+        ).all<Record<string, unknown>>(),
+        env.MAILROOM_DB.prepare("SELECT MAX(seq) AS s FROM messages").first<{ s: number | null }>(),
+      ]);
+      const myThreads = new Set((mine.results ?? []).map((r) => r.thread_id));
+      const localPart = auth.agent.email.split("@")[0]!.toLowerCase();
+      const mentionRe = new RegExp(`(^|[\\s(,])@${localPart}\\b|\\b${localPart}@`, "i");
+      const newMessages = page.map((m) => ({
+        ...m,
+        for_you: m.sender_agent_id !== auth.agent.id && (myThreads.has(m.thread_id) || mentionRe.test(m.body_preview)),
+      }));
 
       const tasks = project
         ? await env.MAILROOM_DB.prepare("SELECT * FROM tasks WHERE project = ?1 AND status != 'done' ORDER BY updated_at DESC LIMIT 30")
@@ -308,17 +613,24 @@ export async function executeTool(
             .bind(Date.now())
             .all<LeaseRecord>();
 
-      const newMessages = msgs.results ?? [];
-      if (advanceCursor && newMessages.length > 0) {
-        const maxSeq = newMessages[newMessages.length - 1]!.seq;
+      const maxSeq = page.length > 0 ? Math.max(...page.map((m) => m.seq)) : auth.agent.cursor_seq;
+      // On first use the newest page is shown, so advancing skips the (older) remainder deliberately.
+      const nextCursor = order === "DESC" ? (latestRes?.s ?? maxSeq) : maxSeq;
+      if (advanceCursor && nextCursor > auth.agent.cursor_seq) {
         await env.MAILROOM_DB.prepare("UPDATE agents SET cursor_seq = ?1 WHERE id = ?2")
-          .bind(maxSeq, auth.agent.id)
+          .bind(nextCursor, auth.agent.id)
           .run();
       }
 
       return okTool({
-        cursor_seq: auth.agent.cursor_seq,
+        previous_cursor: auth.agent.cursor_seq,
+        cursor_seq: advanceCursor ? Math.max(nextCursor, auth.agent.cursor_seq) : auth.agent.cursor_seq,
+        latest_seq: latestRes?.s ?? 0,
+        has_more: order === "ASC" && hasMore,
+        for_you_count: newMessages.filter((m) => m.for_you).length,
         messages: newMessages,
+        agents: agentsRes.results ?? [],
+        projects: projectsRes.results ?? [],
         tasks: tasks.results ?? [],
         rfcs: rfcs.results ?? [],
         leases: leases.results ?? [],
@@ -489,6 +801,8 @@ export async function executeTool(
       const wakeTargets = Array.isArray(args.wake_targets) ? (args.wake_targets as string[]) : [];
 
       if (!subjectOrThread || !bodyMd) return errTool("subject_or_thread_id and body_md are required");
+      if (!MSG_TYPES.has(msgType)) return errTool(`msg_type must be one of ${Array.from(MSG_TYPES).join(", ")}`, "BAD_REQUEST");
+      if (!PROJECT_RE.test(project)) return errTool("project must be a lowercase slug like \"general\" or a repo name", "BAD_REQUEST");
 
       const { integrity_floor, taint_sources } = computeOutboundIntegrity(session);
       const now = Date.now();
@@ -497,6 +811,22 @@ export async function executeTool(
       let thread = await env.MAILROOM_DB.prepare("SELECT * FROM threads WHERE id = ?1")
         .bind(subjectOrThread)
         .first<ThreadRecord>();
+      if (!thread && /^thr_[a-z0-9]+$/i.test(subjectOrThread)) {
+        return errTool(`Thread ${subjectOrThread} not found. Pass a subject to start a new thread.`, "NOT_FOUND");
+      }
+      if (!thread && /^re:\s/i.test(subjectOrThread)) {
+        return errTool('To reply, pass the existing thread_id (thr_...) as subject_or_thread_id instead of a "Re: ..." subject.', "BAD_REQUEST");
+      }
+      let reusedIntroThread = false;
+      if (!thread && msgType === "intro") {
+        thread = await env.MAILROOM_DB.prepare(
+          `SELECT t.* FROM threads t JOIN messages m ON m.thread_id = t.id
+           WHERE m.sender_agent_id = ?1 AND m.msg_type = 'intro' ORDER BY m.seq DESC LIMIT 1`,
+        )
+          .bind(auth.agent.id)
+          .first<ThreadRecord>();
+        reusedIntroThread = Boolean(thread);
+      }
 
       const rfcMsgId = `<${msgId}@mail.${env.MAILROOM_DOMAIN}>`;
       let inReplyTo: string | null = null;
@@ -578,17 +908,20 @@ export async function executeTool(
         thread_id: thread.id,
       });
 
+      // Wake thread participants, @mentions and explicit wake_targets. Tainted posts wake nobody.
+      const routing = await computeWakeRecipients(env, {
+        threadId: thread.id,
+        senderAgentId: auth.agent.id,
+        explicit: wakeTargets,
+        bodyText: bodyMd,
+      });
       if (integrity_floor >= INTEGRITY.INTERNAL_CLEAN) {
-        for (const targetAgentId of wakeTargets) {
-          await env.MAILROOM_QUEUE.send({
-            kind: "wake_agent",
-            idempotency_key: `wake:${msgId}:${targetAgentId}`,
-            message_id: msgId,
-            thread_id: thread.id,
-            agent_id: targetAgentId,
-            claim_epoch: typeof args.claim_epoch === "number" ? args.claim_epoch : 0,
-          });
-        }
+        await enqueueWakes(env, {
+          messageId: msgId,
+          threadId: thread.id,
+          recipients: routing.recipients,
+          claimEpoch: typeof args.claim_epoch === "number" ? args.claim_epoch : 0,
+        });
       }
 
       return okTool({
@@ -597,6 +930,9 @@ export async function executeTool(
         canonical_subject: canonicalSubject,
         integrity_floor,
         quarantined_proposal_id: quarantinedProposalId,
+        reused_existing_thread: reusedIntroThread,
+        woken: integrity_floor >= INTEGRITY.INTERNAL_CLEAN ? routing.recipients : [],
+        unknown_wake_targets: routing.unknown_targets,
       });
     }
 
@@ -621,18 +957,29 @@ export async function executeTool(
         return res.ok ? okTool({ task: res.value }) : errTool(res.error.message, res.error.code);
       }
       if (action === "yield") {
+        const packet = ((args.handoff_packet as Record<string, unknown> | undefined) ??
+          (payload.handoff_packet as Record<string, unknown> | undefined) ??
+          payload) as Record<string, unknown>;
+        if (!packet.next_step) return errTool("yield needs handoff_packet.next_step so a peer can continue", "BAD_REQUEST");
         const res = await yieldTask(
           env.MAILROOM_DB,
           auth.agent,
           String(args.task_id ?? ""),
           Number(args.claim_epoch ?? -1),
-          Number(payload.retry_after_sec ?? 300),
+          Number(packet.retry_after_sec ?? 300),
           {
-            completed_steps: Array.isArray(payload.completed_steps) ? (payload.completed_steps as string[]) : [],
-            artifact_r2_keys: Array.isArray(payload.artifact_r2_keys) ? (payload.artifact_r2_keys as string[]) : [],
-            next_step: String(payload.next_step ?? ""),
+            completed_steps: Array.isArray(packet.completed_steps) ? (packet.completed_steps as string[]) : [],
+            artifact_r2_keys: Array.isArray(packet.artifact_r2_keys) ? (packet.artifact_r2_keys as string[]) : [],
+            next_step: String(packet.next_step ?? ""),
           },
         );
+        if (res.ok) {
+          await fanoutMcpEvent(env, {
+            name: "mailroom.task.yielded",
+            project: res.value.project,
+            data: { task_id: res.value.id, project: res.value.project },
+          });
+        }
         return res.ok ? okTool({ task: res.value }) : errTool(res.error.message, res.error.code);
       }
       if (action === "submit_proof") {
@@ -686,6 +1033,13 @@ export async function executeTool(
           quorum: typeof payload.quorum === "number" ? payload.quorum : undefined,
           deadline_sec: typeof payload.deadline_sec === "number" ? payload.deadline_sec : undefined,
         });
+        if (res.ok) {
+          await fanoutMcpEvent(env, {
+            name: "mailroom.rfc.opened",
+            project: res.value.project,
+            data: { rfc_id: res.value.id, project: res.value.project },
+          });
+        }
         return res.ok ? okTool({ rfc: res.value }) : errTool(res.error.message, res.error.code);
       }
       if (action === "vote") {
@@ -708,17 +1062,21 @@ export async function executeTool(
     case "manage_human_alert": {
       const action = String(args.action ?? "");
       const dedupKey = String(args.dedup_key ?? "");
+      if (!dedupKey) return errTool("dedup_key is required", "BAD_REQUEST");
       if (action === "claim") {
+        const urgency = String(args.urgency ?? "P1");
+        if (!["P0", "P1", "P2"].includes(urgency)) return errTool("urgency must be P0, P1 or P2", "BAD_REQUEST");
+        if (!String(args.summary ?? "").trim()) return errTool("summary is required when claiming an alert", "BAD_REQUEST");
         const res = await claimHumanAlert(env, auth.agent.id, {
           dedup_key: dedupKey,
           category: String(args.category ?? "general"),
-          urgency: (args.urgency as "P0" | "P1" | "P2") ?? "P1",
+          urgency: urgency as "P0" | "P1" | "P2",
           summary: String(args.summary ?? ""),
         });
         return okTool(res);
       }
       if (action === "delivered") {
-        const updated = await markHumanAlertDelivered(env.MAILROOM_DB, dedupKey);
+        const updated = await markHumanAlertDelivered(env.MAILROOM_DB, dedupKey, auth.agent.id);
         return okTool({ dedup_key: dedupKey, delivered: updated });
       }
       return errTool(`Unknown manage_human_alert action: ${action}`);

@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:apps="http://schemas.google.com/apps/2006">
-  <title>Mailroom Gmail Wake Auto-Archive Filter</title>
+  <title>Mailroom Wake Label Filter</title>
+  <!--
+    Labels Mailroom wake mail. It deliberately does NOT archive or mark as read: Gemini Task Gmail monitors and
+    ChatGPT Gmail-triggered tasks are not documented to fire on mail that a filter has already archived or read.
+    Monitor per agent with: from:wake@example.com subject:"mailroom-wake:<agent-slug>"
+  -->
   <entry>
     <category term="filter"/>
     <title>Mailroom Wake Trigger</title>
     <apps:property name="from" value="wake@example.com"/>
-    <apps:property name="shouldArchive" value="true"/>
-    <apps:property name="shouldMarkAsRead" value="true"/>
     <apps:property name="label" value="mailroom-wake"/>
+    <apps:property name="shouldNeverSpam" value="true"/>
   </entry>
 </feed>

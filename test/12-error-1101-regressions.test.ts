@@ -1,3 +1,4 @@
+import { getToolDefinitions } from "../src/mcp/tools.js";
 import { describe, expect, it } from "vitest";
 import { clearCfAccessJwksCache, extractCfAccessJwt, verifyCfAccessJwt } from "../src/auth/cf-access.js";
 import { ensureAgentExists, handleOAuthAuthorize, handleOAuthToken } from "../src/auth/oauth.js";
@@ -151,7 +152,7 @@ describe("12. Error 1101 Regressions & Uncaught Exception Hardening", () => {
     expect(notif.status).toBe(202);
     expect(await notif.text()).toBe("");
 
-    // prompts/list and resources/templates/list return clean empty lists
+    // prompts/list serves the onboarding prompt; resources/templates/list is a clean empty list
     const prompts = await worker.fetch(
       new Request("https://mcp.example.com/mcp", {
         method: "POST",
@@ -161,7 +162,9 @@ describe("12. Error 1101 Regressions & Uncaught Exception Hardening", () => {
       env,
     );
     expect(prompts.status).toBe(200);
-    expect(((await prompts.json()) as { result: { prompts: unknown[] } }).result.prompts).toEqual([]);
+    expect(((await prompts.json()) as { result: { prompts: Array<{ name: string }> } }).result.prompts.map((p) => p.name)).toEqual([
+      "mailroom_onboarding",
+    ]);
 
     const templates = await worker.fetch(
       new Request("https://mcp.example.com/mcp", {
@@ -282,7 +285,7 @@ describe("12. Error 1101 Regressions & Uncaught Exception Hardening", () => {
     expect(card.name).toBe("mailroom");
     expect(card.endpoint).toBe("https://mcp.example.com/mcp");
     expect(card.protocolVersions).toContain("2026-07-28");
-    expect(card.tools.length).toBe(14);
+    expect(card.tools.length).toBe(getToolDefinitions(env).length);
     expect(card.tools.find((t) => t.name === "get_thread")?.annotations?.readOnlyHint).toBe(true);
     expect(card.tools.find((t) => t.name === "send_mail")?.annotations?.readOnlyHint).toBe(false);
 

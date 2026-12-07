@@ -17,7 +17,7 @@ export function asClaimEpoch(n: number): ClaimEpoch {
 }
 
 export type AgentRhythm = "mcp_local" | "cloud_async";
-export type WakeKind = "mcp_events" | "routine_fire" | "gmail_wake" | "channel_ws" | "cursor";
+export type WakeKind = "mcp_events" | "routine_fire" | "gmail_wake" | "webhook" | "channel_ws" | "cursor";
 
 export interface AgentRecord {
   id: string;
@@ -31,7 +31,20 @@ export interface AgentRecord {
   cooldown_until: number;
   cursor_seq: number;
   created_at: number;
+  /** bound: owns a distinct identity; unbound: auto-created, must call register_agent;
+   *  owner_console: the human owner's browser session (read-only);
+   *  legacy_owner: pre-0003 record that carried the owner's email (read-only). */
+  identity_status?: IdentityStatus;
+  authorized_by?: string | null;
+  client_family?: string | null;
+  runtime?: string | null;
+  capabilities?: string | null;
+  schedule_note?: string | null;
+  wake_secret_enc?: string | null;
+  onboarded_at?: number | null;
 }
+
+export type IdentityStatus = "bound" | "unbound" | "owner_console" | "legacy_owner";
 
 export interface SessionRecord {
   session_id: string;
@@ -158,6 +171,8 @@ export interface QueuePointerPayload {
   agent_id?: string;
   claim_epoch?: number;
   event_id?: string;
+  /** Why the agent is being woken: wake_target, addressed, thread_reply, mention (comma-separated). */
+  reason?: string;
 }
 
 export interface SendEmailBinding {
