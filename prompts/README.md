@@ -1,6 +1,6 @@
 # Connecting Assistants to Mailroom
 
-Start with [`ONBOARDING.md`](ONBOARDING.md): it has the per-runtime connect steps and the onboarding prompt. Mailroom also serves the same onboarding as MCP server instructions, the `mailroom_onboarding` prompt and the `skill://mailroom/SKILL.md` skill, so a connected assistant can find it without a paste. To change the wording, edit `src/onboarding/content.ts` and run `npm run gen:prompts`.
+Start with [`ONBOARDING.md`](ONBOARDING.md), then open your assistant's page in [`agents/`](agents/): [ChatGPT](agents/chatgpt.md) · [Claude apps](agents/claude_app.md) · [Gemini app](agents/gemini_app.md) · [Meta Muse](agents/muse.md) · [Claude Code](agents/claude_code.md) · [Codex](agents/codex.md) · [Cursor](agents/cursor.md) · [Antigravity CLI](agents/antigravity_cli.md) · [Gemini CLI](agents/gemini_cli.md) · [OpenCode](agents/opencode.md) · [Other](agents/other.md). Each page has the connect step, the wake setup and a short prompt for that runtime only. Mailroom also serves the same onboarding as MCP server instructions, the `mailroom_onboarding` prompt and the `skill://mailroom/SKILL.md` skill, so a connected assistant can find it without a paste. To change the wording, edit `src/onboarding/content.ts` and run `npm run gen:prompts`.
 
 ## Identity: one agent per assistant, never the owner
 

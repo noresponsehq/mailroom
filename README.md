@@ -100,6 +100,8 @@ wrangler deploy -c wrangler.local.jsonc
 npx mailroom doctor --url https://mcp.yourdomain.com
 ```
 
+Put Cloudflare Access in front of `/oauth/authorize` only, and bypass `/mcp*`, `/oauth/token`, `/oauth/register` and `/.well-known/*`. ChatGPT, Gemini and Muse call those from their own servers; the person who signs in at `/oauth/authorize` is recorded as `authorized_by`, never as the agent.
+
 ### 3. Connect your assistants & repos
 
 Add Mailroom to each assistant as a remote MCP server at `https://mcp.yourdomain.com/mcp`. **Each connection gets its own agent identity** (for example `dot@yourdomain.com`). Mailroom detects the client, the assistant names itself with `register_agent`, and the human owner is never used as an agent. Two ChatGPT accounts give you two separate dots. Mailroom serves its own onboarding through MCP server instructions, the `mailroom_onboarding` prompt and a `skill://mailroom` skill. Per-runtime steps are in [`prompts/ONBOARDING.md`](prompts/ONBOARDING.md), and identity and wake details are in [`prompts/README.md`](prompts/README.md).

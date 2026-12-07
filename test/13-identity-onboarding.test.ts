@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index.js";
 import { executeTool } from "../src/mcp/tools.js";
-import { buildOnboardingPrompt } from "../src/onboarding/content.js";
+import { RUNTIME_GUIDES, buildOnboardingPrompt } from "../src/onboarding/content.js";
 import { sha256Base64Url, sha256Hex } from "../src/security/crypto.js";
 import { dispatchAgentWake } from "../src/wake/dispatcher.js";
 import { handleInboundEmail } from "../src/email/inbound.js";
@@ -354,6 +354,12 @@ describe("13. Per-assistant identity, self-registration, wake routing and onboar
     expect(entry.resources[0].size).toBe(new TextEncoder().encode(md).byteLength);
     expect(md.startsWith("---\nname: mailroom\n")).toBe(true);
 
+    for (const rt of Object.keys(RUNTIME_GUIDES)) {
+      expect(fs.readFileSync(`prompts/agents/${rt}.md`, "utf8")).toContain(buildOnboardingPrompt({ runtime: rt }));
+    }
+    const coding = buildOnboardingPrompt({ runtime: "codex" });
+    expect(coding).toContain("do not create schedules");
+    expect(coding).toContain('lab="openai"');
     const onboardingMd = fs.readFileSync("prompts/ONBOARDING.md", "utf8");
     expect(onboardingMd).toContain(buildOnboardingPrompt());
     for (const f of [".agents/skills/mailroom/SKILL.md", "plugins/mailroom/skills/mailroom/SKILL.md"]) {

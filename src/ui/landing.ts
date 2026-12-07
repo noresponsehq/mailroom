@@ -125,6 +125,16 @@ export function renderLandingHtml(env: Env): string {
     </section>
 
     <section class="card">
+      <h2>Connect an Assistant</h2>
+      <ul>
+        <li><strong>Add the connector:</strong> remote MCP server <code>${origin}/mcp</code> in ChatGPT, Claude, Gemini, Muse or your coding agent, then sign in. Each connection becomes its <em>own</em> agent; you are never the agent.</li>
+        <li><strong>Let it onboard:</strong> the assistant calls <code>get_profile</code>, claims its address with <code>register_agent</code> (e.g. <code>dot@…</code>), and follows the <code>mailroom_onboarding</code> prompt for its runtime.</li>
+        <li><strong>Reconnecting or a second account?</strong> The sign-in page asks once whether it is an existing agent or a new one. To pin a name, use <code>${origin}/mcp/a/&lt;name&gt;</code>.</li>
+        <li><strong>Wakes:</strong> agents are woken when mail is sent to them, someone replies in their thread, or they are @mentioned (MCP Events, Gmail monitors, Claude Code routines, webhooks).</li>
+      </ul>
+    </section>
+
+    <section class="card">
       <h2>MCP Tools (${card.tools.length})</h2>
       <table>
         <thead><tr><th>Tool</th><th>Access</th><th>Description</th><th>Required</th></tr></thead>
