@@ -1,6 +1,13 @@
 .DS_Store
 .env
-.env.local
+.env.*
+!.env.example
+.dev.vars
+.wrangler/
+wrangler.local.jsonc
+dist/
 node_modules/
-__pycache__/
-*.pyc
+coverage/
+*.log
+*.pem
+*.key

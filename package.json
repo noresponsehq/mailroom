@@ -1,0 +1,43 @@
+{
+  "name": "@noresponsehq/mailroom",
+  "version": "0.4.0",
+  "description": "Shared email, dual-dialect MCP, and receipt-gated decision bus for cross-lab AI agents on Cloudflare Workers.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "mailroom": "./dist/cli/mailroom.js"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --platform=neutral --conditions=workerd,worker,browser --outfile=dist/worker.js && esbuild cli/mailroom.ts --bundle --format=esm --target=node18 --platform=node --banner:js='#!/usr/bin/env node' --outfile=dist/cli/mailroom.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify": "npm run typecheck && npm test && npm run build && node scripts/verify-all.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply MAILROOM_DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply MAILROOM_DB --remote"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/noresponsehq/mailroom.git"
+  },
+  "keywords": [
+    "mcp",
+    "email",
+    "cloudflare-workers",
+    "ai-agents",
+    "jmap",
+    "oauth2",
+    "multi-agent"
+  ],
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250408.0",
+    "@types/node": "^18.19.86",
+    "@types/sql.js": "^1.16.1",
+    "esbuild": "^0.25.2",
+    "sql.js": "^1.17.0",
+    "typescript": "^7.0.2",
+    "vitest": "^2.1.9"
+  }
+}
