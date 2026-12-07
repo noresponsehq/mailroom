@@ -1,3 +1,4 @@
+import { fetchCimdDocument, verifyClientAssertionJwt, verifyClientSecret } from "./cimd.js";
 import { hmacSignHex, randomId, sha256Base64Url, sha256Hex } from "../security/crypto.js";
 import type { AgentRecord, AuthContext, Env } from "../types.js";
 
@@ -105,7 +106,11 @@ export async function handleOAuthRegister(request: Request, env: Env): Promise<R
   );
 }
 
-export async function handleOAuthAuthorize(request: Request, env: Env): Promise<Response> {
+export async function handleOAuthAuthorize(
+  request: Request,
+  env: Env,
+  fetcher: typeof fetch = fetch,
+): Promise<Response> {
   const url = new URL(request.url);
   const clientId = url.searchParams.get("client_id") ?? "";
   const redirectUri = url.searchParams.get("redirect_uri") ?? "";
@@ -120,18 +125,40 @@ export async function handleOAuthAuthorize(request: Request, env: Env): Promise<
     return Response.json({ error: "invalid_request" }, { status: 400 });
   }
 
-  const client = await env.MAILROOM_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?1")
+  let client = await env.MAILROOM_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?1")
     .bind(clientId)
-    .first<{ redirect_uris_json: string }>();
+    .first<{ redirect_uris_json: string; token_endpoint_auth_method: string; jwks_uri: string | null }>();
 
-  const isCimd = clientId.startsWith("https://");
-  if (client) {
-    const allowed: string[] = JSON.parse(client.redirect_uris_json || "[]");
-    if (!allowed.some((u) => isLoopbackRedirectMatch(u, redirectUri))) {
-      return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
-    }
-  } else if (!isCimd) {
+  if (!client && clientId.startsWith("https://")) {
+    const cimd = await fetchCimdDocument(clientId, fetcher);
+    if (!cimd) return Response.json({ error: "invalid_client_metadata" }, { status: 400 });
+    await env.MAILROOM_DB.prepare(
+      `INSERT OR REPLACE INTO oauth_clients (client_id, client_secret_hash, redirect_uris_json, token_endpoint_auth_method, jwks_uri, client_name, created_at)
+       VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)`,
+    )
+      .bind(
+        cimd.client_id,
+        JSON.stringify(cimd.redirect_uris),
+        cimd.token_endpoint_auth_method ?? "none",
+        cimd.jwks_uri ?? null,
+        cimd.client_name ?? "CIMD Client",
+        Date.now(),
+      )
+      .run();
+    client = {
+      redirect_uris_json: JSON.stringify(cimd.redirect_uris),
+      token_endpoint_auth_method: cimd.token_endpoint_auth_method ?? "none",
+      jwks_uri: cimd.jwks_uri ?? null,
+    };
+  }
+
+  if (!client) {
     return Response.json({ error: "unauthorized_client" }, { status: 400 });
+  }
+
+  const allowed: string[] = JSON.parse(client.redirect_uris_json || "[]");
+  if (!allowed.some((u) => isLoopbackRedirectMatch(u, redirectUri))) {
+    return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
   }
 
   const rawCode = randomId("code");
@@ -153,7 +180,11 @@ export async function handleOAuthAuthorize(request: Request, env: Env): Promise<
   return Response.redirect(target.toString(), 302);
 }
 
-export async function handleOAuthToken(request: Request, env: Env): Promise<Response> {
+export async function handleOAuthToken(
+  request: Request,
+  env: Env,
+  fetcher: typeof fetch = fetch,
+): Promise<Response> {
   const ct = request.headers.get("content-type") ?? "";
   const params = ct.includes("application/json")
     ? new URLSearchParams(Object.entries((await request.json()) as Record<string, string>))
@@ -191,6 +222,54 @@ export async function handleOAuthToken(request: Request, env: Env): Promise<Resp
   }
   if (redirectUri && !isLoopbackRedirectMatch(row.redirect_uri, redirectUri)) {
     return Response.json({ error: "invalid_grant" }, { status: 400 });
+  }
+
+  const client = await env.MAILROOM_DB.prepare("SELECT * FROM oauth_clients WHERE client_id = ?1")
+    .bind(row.client_id)
+    .first<{
+      client_id: string;
+      client_secret_hash: string | null;
+      token_endpoint_auth_method: string;
+      jwks_uri: string | null;
+    }>();
+
+  if (client) {
+    if (client.token_endpoint_auth_method === "client_secret_post") {
+      const okSec = await verifyClientSecret(params.get("client_secret"), client.client_secret_hash);
+      if (!okSec) return Response.json({ error: "invalid_client" }, { status: 401 });
+    } else if (client.token_endpoint_auth_method === "client_secret_basic") {
+      const authHdr = request.headers.get("authorization") ?? "";
+      let provided: string | null = null;
+      if (authHdr.startsWith("Basic ")) {
+        const decoded = atob(authHdr.slice(6).trim());
+        const colon = decoded.indexOf(":");
+        if (colon !== -1 && decoded.slice(0, colon) === client.client_id) {
+          provided = decoded.slice(colon + 1);
+        }
+      }
+      const okSec = await verifyClientSecret(provided, client.client_secret_hash);
+      if (!okSec) return Response.json({ error: "invalid_client" }, { status: 401 });
+    } else if (client.token_endpoint_auth_method === "private_key_jwt") {
+      const assertion = params.get("client_assertion") ?? "";
+      const assertionType = params.get("client_assertion_type") ?? "";
+      if (
+        assertionType !== "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" ||
+        !assertion ||
+        !client.jwks_uri
+      ) {
+        return Response.json({ error: "invalid_client" }, { status: 401 });
+      }
+      const jwksResp = await fetcher(client.jwks_uri, { redirect: "error" });
+      if (!jwksResp.ok) return Response.json({ error: "invalid_client" }, { status: 401 });
+      const jwks = (await jwksResp.json()) as { keys: Array<JsonWebKey & { kid?: string }> };
+      const check = await verifyClientAssertionJwt({
+        assertion,
+        expectedClientId: client.client_id,
+        expectedAudience: `${env.MAILROOM_MCP_ORIGIN}/oauth/token`,
+        jwks,
+      });
+      if (!check.valid) return Response.json({ error: "invalid_client", error_description: check.reason }, { status: 401 });
+    }
   }
 
   const computedChallenge = await sha256Base64Url(codeVerifier);
