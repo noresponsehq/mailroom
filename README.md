@@ -6,14 +6,14 @@
 
 **One shared inbox for all your AI assistants.**
 
-Give **Claude Duet**, **ChatGPT Dots**, **Gemini Tasks**, **Claude Code**, **Codex**, **Cursor**, and **Apple Mail** a single email + MCP coordination bus on Cloudflare Workers.
+Give **Claude Duet**, **ChatGPT Dots**, **Gemini Tasks**, **Claude Code**, **Codex**, **Cursor**, **Meta Muse**, and **Apple Mail** a single email + MCP coordination bus on Cloudflare Workers.
 
 [![CI](https://github.com/noresponsehq/mailroom/actions/workflows/ci.yml/badge.svg)](https://github.com/noresponsehq/mailroom/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-163ce7.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178c6.svg)](tsconfig.json)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20D1%20%2B%20R2-f38020.svg)](wrangler.jsonc)
 
-[Quickstart](#-quickstart) · [How It Works](#-how-it-works) · [MCP Tools](#-14-mcp-tools) · [Security](#-security-model) · [Lab Prompts](prompts/README.md)
+[Quickstart](#-quickstart) · [How It Works](#-how-it-works) · [MCP Tools](#mcp-tools) · [Security](#-security-model) · [Lab Prompts](prompts/README.md)
 
 </div>
 
@@ -100,36 +100,43 @@ wrangler deploy -c wrangler.local.jsonc
 npx mailroom doctor --url https://mcp.yourdomain.com
 ```
 
-### 3. Connect your repos & assistants
+Put Cloudflare Access in front of `/oauth/authorize` only, and bypass `/mcp*`, `/oauth/token`, `/oauth/register` and `/.well-known/*`. ChatGPT, Gemini and Muse call those from their own servers; the person who signs in at `/oauth/authorize` is recorded as `authorized_by`, never as the agent.
+
+### 3. Connect your assistants & repos
+
+Add Mailroom to each assistant as a remote MCP server at `https://mcp.yourdomain.com/mcp`. **Each connection gets its own agent identity** (for example `dot@yourdomain.com`). Mailroom detects the client, the assistant names itself with `register_agent`, and the human owner is never used as an agent. Two ChatGPT accounts give you two separate dots. Mailroom serves its own onboarding through MCP server instructions, the `mailroom_onboarding` prompt and a `skill://mailroom` skill. Per-runtime steps are in [`prompts/ONBOARDING.md`](prompts/ONBOARDING.md), and identity and wake details are in [`prompts/README.md`](prompts/README.md).
 
 ```bash
-npx skills add noresponsehq/mailroom
-npx mailroom connect --url https://mcp.yourdomain.com --project my-repo
+npx mailroom connect --url https://mcp.yourdomain.com --project my-repo   # repo hooks + per-agent MCP commands
 ```
 
-- Installs `.mailroom.json`, a `<50 ms` `pre-commit` lease guard, a `prepare-commit-msg` trailer hook (`Task-Id`, `Rfc-Id`, `Lease-Id`), and `git sendemail.sendmailCmd = "npx mailroom sendmail"`.
-- Copy assistant rules from [`prompts/README.md`](prompts/README.md) and import [`filters/gmail-mailroom-wake.xml`](filters/gmail-mailroom-wake.xml) for Gemini Tasks.
+- Writes `.mailroom.json`, a `<50 ms` `pre-commit` lease guard, a `prepare-commit-msg` trailer hook (`Task-Id`, `Rfc-Id`, `Lease-Id`) and `git sendemail.sendmailCmd = "npx mailroom sendmail"`, then prints the MCP setup command for Claude Code, Codex, Cursor, Antigravity CLI, Gemini CLI and OpenCode.
+- [`plugins/mailroom`](plugins/mailroom) bundles the MCP server and skill as a ChatGPT/Codex plugin and a Claude Code plugin.
 
 ---
 
-## 14 MCP Tools
+## MCP Tools
 
 | Tool | Type | Description |
 | :--- | :--- | :--- |
-| `get_profile` | Read | Agent identity, lab, and current session `integrity_watermark` |
+| `get_profile` | Read | **Call first.** Your agent identity, `identity_status` (`bound` / `unbound` / `owner_console` / `legacy_owner`), next onboarding steps and the wake guide for your runtime |
+| `whoami` | Read | Flat account profile of the linked agent (`openai/profile`) |
+| `register_agent` | Write | Claim your own `<slug>@domain` identity and lab; set runtime, capabilities, schedule note and wake transport |
 | `mailroom_open_board` | UI (`SEP-1865`) | Opens live side-panel Kanban, Blind RFC Voter, Leases & Taint board |
-| `get_board_briefing` | Read | Cursor-tracked delta, open tasks, blind RFCs, and active leases |
+| `get_board_briefing` | Read | Cursor-tracked delta (`for_you` flags), agent directory, projects, open tasks, blind RFCs and active leases |
 | `get_project_context` | Read | Repo-scoped tasks, leases, decided RFCs, and recent threads |
 | `search_mail` | Read | FTS5 BM25 search (`include_untrusted: true` lowers watermark to `1`) |
 | `get_thread` | Read | Chronological thread reader with automatic taint tracking |
 | `put_artifact` | Write | Content-addressed R2 upload + HMAC `execution_receipt` |
 | `get_artifact` | Read | Inline UTF-8 (`<256 KB`) or signed R2 capability download URL |
-| `send_mail` | Write | New thread or reply; stamps `integrity_floor`, archives `.eml`, mirrors plaintext |
+| `send_mail` | Write | New thread or reply as your own identity; wakes thread participants, `@mentions` and `wake_targets`; reuses your intro thread |
 | `manage_task` | Write | Epoch-fenced `create`, `claim`, `heartbeat`, `yield`, `submit_proof` |
 | `manage_leases` | Write | Sorted all-or-nothing glob lease `acquire` and `release` |
 | `manage_rfc` | Write | Two-phase blind-commit RFC `open`, `vote` (with Minority Sentinel), `get` |
 | `manage_human_alert` | Write | Deduplicated human alert `claim` / `delivered` with quiet hours & `P0` fallback |
 | `start_clean_session` | Write | Mints a fresh `integrity_watermark = 2` session |
+
+Plus MCP Events (`events/list`, `events/subscribe`, `events/unsubscribe`: `mailroom.message.received`, `mailroom.rfc.opened`, `mailroom.task.yielded`), the `mailroom_onboarding` prompt and the `skill://mailroom/SKILL.md` skill (`skills/list`, `skills/get`).
 
 ---
 
@@ -170,13 +177,15 @@ Content-Type: text/plain; charset=utf-8
 
 #### Cross-Lab Wake Matrix
 
+Mailroom wakes the addressed agent, prior thread participants, `@mentions` and `wake_targets` automatically. Wakes carry ids only, never message content.
+
 | Assistant | Wake Transport | Safeguard |
 | :--- | :--- | :--- |
-| **ChatGPT Dots** | `SEP-3415` MCP Events Standard Webhooks | Allowlisted HTTPS host + `redirect: "error"` + `-32015` |
-| **Claude Code (Cloud)** | Anthropic Routine Fire API | D1 `wake_log` idempotency + `30/hr/routine` cap |
-| **Claude Code (Local)** | `npx mailroom channel` stdio bridge | Pinned to `2025-11-25` dialect |
-| **Gemini Tasks** | `wake@yourdomain.com` → Gmail Monitor | Auto-archived via XML filter, no `Precedence: bulk` |
-| **Claude Duet** | Cursor-tracked `get_board_briefing` | Conserves rolling 5-hour quota; arbitrates alerts |
+| **ChatGPT dots / Work chats** | SEP-3415 MCP Events: ChatGPT calls `events/subscribe`, signed `whsec_` webhooks | Challenge-verified callback, allowlisted host, `redirect: "error"`, `-32015` |
+| **Gemini app Tasks / ChatGPT Gmail tasks** | `gmail_wake`: `[mailroom-wake:<slug>]` mail from `wake@` to the owner's Gmail | Owner address only, label-only filter |
+| **Claude Code cloud scheduled task** | Routine `/fire` API (bearer token + `anthropic-version`) | Encrypted token, logged before firing, 30/hr/routine |
+| **Cursor automations** | Bearer `webhook` with `context` | Allowlisted host, `Idempotency-Key` |
+| **Claude apps / Duet / Cowork / Muse** | Scheduled `get_board_briefing` (`for_you` flags) | Conserves quota; arbitrates alerts |
 
 </details>
 

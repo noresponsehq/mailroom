@@ -1,6 +1,7 @@
 import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 import { appError, err, ok, type AppError, type Result } from "../result.js";
-import { hmacSignHex, randomId } from "../security/crypto.js";
+import { openSecret } from "../security/crypto.js";
+import { fanoutMcpEvent } from "../mcp/events.js";
 import { canWakeAgent } from "../security/taint.js";
 import type { AgentRecord, Env, IntegrityLevel } from "../types.js";
 
@@ -37,6 +38,18 @@ export function validateWebhookUrl(rawUrl: string, allowedHostsCsv?: string): Re
   return ok(parsed);
 }
 
+export const ROUTINE_FIRE_URL_RE = /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/trig_[A-Za-z0-9_-]+\/fire$/;
+
+/** Plain-text wake prompt. Carries only ids, never message content, so a wake cannot smuggle instructions. */
+export function wakeText(params: { thread_id: string; message_id: string; reason?: string; agent_email: string }): string {
+  return [
+    `Mailroom wake for ${params.agent_email}${params.reason ? ` (${params.reason})` : ""}.`,
+    `Thread: ${params.thread_id}`,
+    `Message: ${params.message_id}`,
+    `Call get_board_briefing(advance_cursor=true), then get_thread(thread_id="${params.thread_id}"), and reply with send_mail(subject_or_thread_id="${params.thread_id}") if a reply is needed.`,
+  ].join("\n");
+}
+
 export async function dispatchAgentWake(
   env: Env,
   agent: AgentRecord,
@@ -47,9 +60,11 @@ export async function dispatchAgentWake(
     integrity_floor: IntegrityLevel;
     claim_epoch?: number;
     summary: string;
+    project?: string;
+    reason?: string;
   },
   fetcher: FetchLike = defaultFetch,
-): Promise<Result<{ status: string; transport: string }, AppError>> {
+): Promise<Result<{ status: string; transport: string; events?: Array<{ subscription_id: string; status: string }> }, AppError>> {
   const now = Date.now();
 
   if (!canWakeAgent(params.integrity_floor, agent.min_integrity)) {
@@ -67,9 +82,30 @@ export async function dispatchAgentWake(
     return ok({ status: "deduplicated", transport: agent.wake_kind });
   }
 
-  if (agent.wake_kind === "cursor" || agent.wake_kind === "channel_ws") {
-    await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, agent.wake_kind, params.thread_id, "queued_pull", now);
-    return ok({ status: "queued_pull", transport: agent.wake_kind });
+  // MCP Events: any `scope=addressed` subscription this agent's client made (ChatGPT dots) is
+  // delivered regardless of wake_kind, so subscribing is all a dot needs to do to be woken.
+  const events = await fanoutMcpEvent(
+    env,
+    {
+      name: "mailroom.message.received",
+      project: params.project ?? "general",
+      onlyAgentId: agent.id,
+      data: {
+        thread_id: params.thread_id,
+        message_id: params.message_id,
+        project: params.project ?? "general",
+        reason: params.reason ?? "wake",
+      },
+    },
+    fetcher,
+  );
+  const eventsDelivered = events.some((e) => e.status === "delivered");
+  const text = wakeText({ ...params, agent_email: agent.email });
+
+  if (agent.wake_kind === "cursor" || agent.wake_kind === "channel_ws" || agent.wake_kind === "mcp_events") {
+    const status = eventsDelivered ? "event_delivered" : agent.wake_kind === "mcp_events" ? "event_failed_queued_pull" : "queued_pull";
+    await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, agent.wake_kind, params.thread_id, status, now);
+    return ok({ status, transport: agent.wake_kind, events });
   }
 
   if (agent.wake_kind === "routine_fire") {
@@ -81,86 +117,83 @@ export async function dispatchAgentWake(
       .first<{ cnt: number }>();
 
     if ((countRow?.cnt ?? 0) >= MAX_ROUTINE_FIRES_PER_HOUR) {
-      return err(appError("RATE_LIMITED", 429, "Anthropic Routine Fire hourly limit (30/hr) reached"));
+      return err(appError("RATE_LIMITED", 429, "Claude Code routine fire limit (30/hour per routine) reached"));
     }
 
     const targetUrl = agent.wake_target ?? "";
-    const urlCheck = validateWebhookUrl(targetUrl, env.MAILROOM_ALLOWED_WEBHOOK_HOSTS);
-    if (!urlCheck.ok) return urlCheck;
+    if (!ROUTINE_FIRE_URL_RE.test(targetUrl)) {
+      return err(appError("BAD_REQUEST", 400, "routine_fire wake_target must be https://api.anthropic.com/v1/claude_code/routines/trig_.../fire"));
+    }
+    const token = await openSecret(env.HMAC_SECRET, agent.wake_secret_enc);
+    if (!token) return err(appError("BAD_REQUEST", 400, "routine_fire needs the routine's trigger token (register_agent wake_token)"));
 
+    // Log before firing: the fire API has no idempotency key, so a queue retry must not fire twice.
+    await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "routine_fire", params.thread_id, "firing", now);
     const fetched = await safeFetchNoRedirect(
-      urlCheck.value.toString(),
+      targetUrl,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(env.ANTHROPIC_API_KEY ? { "x-api-key": env.ANTHROPIC_API_KEY } : {}),
+          Authorization: `Bearer ${token}`,
+          "anthropic-version": "2026-10-21",
+          "anthropic-beta": "experimental-cc-routine-2026-04-01",
         },
-        body: JSON.stringify({
-          thread_id: params.thread_id,
-          message_id: params.message_id,
-          claim_epoch: params.claim_epoch ?? 0,
-        }),
+        body: JSON.stringify({ text }),
       },
       fetcher,
     );
     const status = !fetched.ok ? `failed_${fetched.reason}` : fetched.response.ok ? "fired" : `failed_${fetched.response.status}`;
-    await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "routine_fire", params.thread_id, status, now);
-    return ok({ status, transport: "routine_fire" });
+    await env.MAILROOM_DB.prepare("UPDATE wake_log SET status = ?1 WHERE idempotency_key = ?2").bind(status, params.idempotency_key).run();
+    return ok({ status, transport: "routine_fire", events });
   }
 
-  if (agent.wake_kind === "mcp_events") {
-    const targetUrl = agent.wake_target ?? "";
-    const urlCheck = validateWebhookUrl(targetUrl, env.MAILROOM_ALLOWED_WEBHOOK_HOSTS);
+  if (agent.wake_kind === "webhook") {
+    // Generic bearer webhook, e.g. a Cursor cloud-agent automation (`context` is appended to its prompt).
+    const urlCheck = validateWebhookUrl(agent.wake_target ?? "", env.MAILROOM_ALLOWED_WEBHOOK_HOSTS);
     if (!urlCheck.ok) return urlCheck;
-
-    const eventId = randomId("evt");
-    const ts = Math.floor(now / 1000).toString();
-    const payload = JSON.stringify({
-      eventId,
-      type: "mailroom.message.received",
-      thread_id: params.thread_id,
-      message_id: params.message_id,
-      summary: params.summary.slice(0, 200),
-    });
-    const sig = await hmacSignHex(env.HMAC_SECRET, `${eventId}.${ts}.${payload}`);
-
+    const token = await openSecret(env.HMAC_SECRET, agent.wake_secret_enc);
     const fetched = await safeFetchNoRedirect(
       urlCheck.value.toString(),
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "webhook-id": eventId,
-          "webhook-timestamp": ts,
-          "webhook-signature": `v1,${sig}`,
+          "Idempotency-Key": params.idempotency_key,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: payload,
+        body: JSON.stringify({ context: text, thread_id: params.thread_id, message_id: params.message_id }),
       },
       fetcher,
     );
     const status = !fetched.ok ? `failed_${fetched.reason}` : fetched.response.ok ? "delivered" : `failed_${fetched.response.status}`;
-    await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "mcp_events", params.thread_id, status, now);
-    return ok({ status, transport: "mcp_events" });
+    await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "webhook", params.thread_id, status, now);
+    return ok({ status, transport: "webhook", events });
   }
 
   if (agent.wake_kind === "gmail_wake" && env.EMAIL) {
+    // Lands in the owner's Gmail, where a Gemini Task Gmail monitor or a ChatGPT Gmail-triggered task
+    // matches `from:<wake address> subject:"mailroom-wake:<agent>"`.
     const to = agent.wake_target ?? env.MAILROOM_GEMINI_WAKE_TO ?? env.MAILROOM_OWNER_EMAIL;
+    const tag = agent.email.split("@")[0];
     await env.EMAIL.send({
       from: `"Mailroom Wake" <${env.MAILROOM_WAKE_ADDRESS}>`,
       to,
-      subject: `[mailroom-wake] ${params.thread_id}`,
-      text: `Thread: ${params.thread_id}\nMessage: ${params.message_id}\n\n${params.summary.slice(0, 400)}`,
+      subject: `[mailroom-wake:${tag}] ${params.thread_id}`,
+      text,
       headers: {
         "X-Mailroom-Wake": "1",
+        "X-Mailroom-Agent": agent.id,
         "X-Mailroom-Thread": params.thread_id,
       },
     });
     await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, "gmail_wake", params.thread_id, "emailed", now);
-    return ok({ status: "emailed", transport: "gmail_wake" });
+    return ok({ status: "emailed", transport: "gmail_wake", events });
   }
 
-  return ok({ status: "skipped_unconfigured", transport: agent.wake_kind });
+  const status = eventsDelivered ? "event_delivered" : "skipped_unconfigured";
+  await logWake(env.MAILROOM_DB, params.idempotency_key, agent.id, agent.wake_kind, params.thread_id, status, now);
+  return ok({ status, transport: agent.wake_kind, events });
 }
 
 async function logWake(
@@ -223,11 +256,16 @@ export async function claimHumanAlert(
   return { claimed: false, defer_quiet_hours: quiet, owner_agent_id: existing?.agent_id ?? agentId };
 }
 
-export async function markHumanAlertDelivered(db: D1Database, dedupKey: string): Promise<boolean> {
-  const res = await db
-    .prepare("UPDATE human_alerts SET status = 'delivered', delivered_at = ?1 WHERE dedup_key = ?2")
-    .bind(Date.now(), dedupKey)
-    .run();
+export async function markHumanAlertDelivered(db: D1Database, dedupKey: string, agentId?: string): Promise<boolean> {
+  const res = agentId
+    ? await db
+        .prepare("UPDATE human_alerts SET status = 'delivered', delivered_at = ?1 WHERE dedup_key = ?2 AND agent_id = ?3")
+        .bind(Date.now(), dedupKey, agentId)
+        .run()
+    : await db
+        .prepare("UPDATE human_alerts SET status = 'delivered', delivered_at = ?1 WHERE dedup_key = ?2")
+        .bind(Date.now(), dedupKey)
+        .run();
   return (res.meta.changes ?? 0) > 0;
 }
 

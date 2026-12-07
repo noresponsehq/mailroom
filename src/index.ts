@@ -7,6 +7,7 @@ import {
   protectedResourceMetadata,
   unauthorizedResponse,
 } from "./auth/oauth.js";
+import { slugFromPath } from "./auth/identity.js";
 import { evaluatePrCoordination, postGitHubCheckRun } from "./coordination/github-checks.js";
 import { MailroomChannelHub } from "./channel/hub.js";
 
@@ -120,6 +121,12 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       return withCors(Response.json(protectedResourceMetadata(env)));
     }
 
+    if (request.method === "GET" && pathname.startsWith("/.well-known/oauth-protected-resource/mcp/a/")) {
+      const resourcePath = pathname.slice("/.well-known/oauth-protected-resource".length);
+      if (!slugFromPath(env, resourcePath)) return withCors(new Response("Not Found", { status: 404 }));
+      return withCors(Response.json(protectedResourceMetadata(env, `${env.MAILROOM_MCP_ORIGIN}${resourcePath}`)));
+    }
+
     if (
       request.method === "GET" &&
       (pathname === "/.well-known/oauth-authorization-server" ||
@@ -141,7 +148,7 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
     }
 
     if (request.method === "GET" && pathname === "/oauth/userinfo") {
-      const auth = await authenticateRequest(request, env);
+      const auth = await authenticateRequest(request, env, undefined, null);
       if (!auth) return unauthorizedResponse(env);
       return Response.json({
         sub: auth.agent.id,
@@ -152,37 +159,40 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
     }
 
     if (request.method === "GET" && pathname === "/channel/ws") {
-      const auth = await authenticateRequest(request, env);
+      const auth = await authenticateRequest(request, env, undefined, null);
       if (!auth) return unauthorizedResponse(env);
       if (!env.MAILROOM_CHANNEL_HUB) return new Response("Channel hub not bound", { status: 501 });
       const stub = env.MAILROOM_CHANNEL_HUB.get(env.MAILROOM_CHANNEL_HUB.idFromName("global"));
       return stub.fetch(request);
     }
 
-    if (request.method === "POST" && pathname === "/mcp") {
-      const auth = await authenticateRequest(request, env);
-      if (!auth) return withCors(unauthorizedResponse(env));
-      return withCors(await handleMcpRequest(request, env, auth));
-    }
-
-    if (request.method === "GET" && pathname === "/mcp") {
-      return withCors(new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST, DELETE, OPTIONS" } }));
-    }
-
-    if (request.method === "DELETE" && pathname === "/mcp") {
-      const auth = await authenticateRequest(request, env);
-      if (!auth) return withCors(unauthorizedResponse(env));
-      return withCors(new Response(null, { status: 204 }));
+    // `/mcp` (shared, identity inferred) and `/mcp/a/<agent-name>` (per-agent connector URL).
+    const mcpSlug = pathname === "/mcp" || pathname.startsWith("/mcp/a/") ? slugFromPath(env, pathname) : undefined;
+    if (mcpSlug !== undefined) {
+      const resource = `${env.MAILROOM_MCP_ORIGIN}${pathname}`;
+      if (request.method === "POST") {
+        const auth = await authenticateRequest(request, env, undefined, resource);
+        if (!auth) return withCors(unauthorizedResponse(env, "Authentication required", pathname));
+        return withCors(await handleMcpRequest(request, env, auth, { connectorSlug: mcpSlug }));
+      }
+      if (request.method === "GET") {
+        return withCors(new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST, DELETE, OPTIONS" } }));
+      }
+      if (request.method === "DELETE") {
+        const auth = await authenticateRequest(request, env, undefined, resource);
+        if (!auth) return withCors(unauthorizedResponse(env, "Authentication required", pathname));
+        return withCors(new Response(null, { status: 204 }));
+      }
     }
 
     if (request.method === "GET" && pathname === "/.well-known/jmap") {
-      const auth = await authenticateRequest(request, env);
+      const auth = await authenticateRequest(request, env, undefined, null);
       if (!auth) return unauthorizedResponse(env);
       return Response.json(jmapSessionDocument(env));
     }
 
     if (request.method === "POST" && pathname === "/jmap") {
-      const auth = await authenticateRequest(request, env);
+      const auth = await authenticateRequest(request, env, undefined, null);
       if (!auth) return unauthorizedResponse(env);
       return handleJmapRequest(request, env);
     }
@@ -225,7 +235,7 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
     }
 
     if (request.method === "POST" && pathname === "/api/leases/check") {
-      const auth = await authenticateRequest(request, env);
+      const auth = await authenticateRequest(request, env, undefined, null);
       if (!auth) return unauthorizedResponse(env);
       const body = (await request.json().catch(() => null)) as { project?: string; paths?: string[] } | null;
       if (!body?.project || !Array.isArray(body.paths)) {
@@ -387,12 +397,12 @@ async function processMirrorJob(env: Env, messageId: string, threadId: string): 
   }
 
   if (msg.integrity_floor >= INTEGRITY.INTERNAL_CLEAN) {
+    // `scope=all` subscribers see every clean message; addressed delivery happens in processWakeJob.
     await fanoutMcpEvent(env, {
-      type: "mailroom.message.received",
+      name: "mailroom.message.received",
       project: msg.project,
-      thread_id: msg.thread_id,
-      message_id: msg.id,
-      summary: msg.body_preview.slice(0, 200),
+      cursor: String(msg.seq),
+      data: { thread_id: msg.thread_id, message_id: msg.id, project: msg.project, reason: "bus" },
     });
   }
 }
@@ -411,6 +421,8 @@ async function processWakeJob(env: Env, payload: QueuePointerPayload): Promise<v
     integrity_floor: msg.integrity_floor,
     claim_epoch: payload.claim_epoch,
     summary: msg.body_preview,
+    project: msg.project,
+    reason: payload.reason,
   });
 }
 

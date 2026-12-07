@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { claimHumanAlert, dispatchAgentWake, triggerP0Fallbacks, validateWebhookUrl } from "../src/wake/dispatcher.js";
 import { INTEGRITY, type AgentRecord } from "../src/types.js";
+import { subscribeMcpEvents } from "../src/mcp/events.js";
 import { createTestEnv } from "./helpers/mock-env.js";
 
 describe("07. Wake Bus SSRF Hardening, Taint Suppression, & P0 Alert Arbiter", () => {
@@ -15,9 +16,22 @@ describe("07. Wake Bus SSRF Hardening, Taint Suppression, & P0 Alert Arbiter", (
     const { env } = await createTestEnv();
     const calls: Array<{ url: string; headers: Record<string, string> }> = [];
     const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { type?: string; challenge?: string };
+      if (body.type === "verification") return Response.json({ challenge: body.challenge });
       calls.push({ url: String(url), headers: (init?.headers as Record<string, string>) ?? {} });
       return new Response("ok", { status: 200 });
     }) as typeof fetch;
+    const sub = await subscribeMcpEvents(
+      env,
+      "agent_dots",
+      {
+        name: "mailroom.message.received",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://api.openai.com/v1/mcp/events", secret: `whsec_${btoa("x".repeat(32))}` },
+      },
+      mockFetch,
+    );
+    expect(sub.ok).toBe(true);
 
     const dots: AgentRecord = {
       id: "agent_dots",
@@ -27,7 +41,7 @@ describe("07. Wake Bus SSRF Hardening, Taint Suppression, & P0 Alert Arbiter", (
       rhythm: "cloud_async",
       min_integrity: 2,
       wake_kind: "mcp_events",
-      wake_target: "https://api.openai.com/v1/mcp/events",
+      wake_target: null,
       cooldown_until: 0,
       cursor_seq: 0,
       created_at: 1,
@@ -60,8 +74,10 @@ describe("07. Wake Bus SSRF Hardening, Taint Suppression, & P0 Alert Arbiter", (
       },
       mockFetch,
     );
-    expect(delivered.ok && delivered.value.status).toBe("delivered");
+    expect(delivered.ok && delivered.value.status).toBe("event_delivered");
     expect(calls[0]?.headers["webhook-id"]).toMatch(/^evt_/);
+    expect(calls[0]?.headers["webhook-signature"]).toMatch(/^v1,[A-Za-z0-9+/]+=*$/);
+    expect(calls[0]?.headers["X-MCP-Subscription-Id"]).toBe(sub.ok ? sub.value.id : "");
 
     const dup = await dispatchAgentWake(
       env,

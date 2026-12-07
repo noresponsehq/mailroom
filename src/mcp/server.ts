@@ -1,7 +1,10 @@
 import { mintStatelessSessionId } from "../auth/oauth.js";
 import { BOARD_HTML, BOARD_MIME_TYPE, BOARD_RESOURCE_URI } from "../ui/board.js";
 import type { AuthContext, Env } from "../types.js";
-import { subscribeMcpEvents, unsubscribeMcpEvents } from "./events.js";
+import { EVENT_CATALOG, subscribeMcpEvents, unsubscribeMcpEvents } from "./events.js";
+import { RUNTIMES } from "../auth/identity.js";
+import { SERVER_INSTRUCTIONS, buildOnboardingPrompt, buildSkillMarkdown, SKILL_DESCRIPTION, SKILL_NAME } from "../onboarding/content.js";
+import { sha256Hex } from "../security/crypto.js";
 import { executeTool, getToolDefinitions } from "./tools.js";
 
 const MCP_2026_VERSION = "2026-07-28";
@@ -19,11 +22,30 @@ function withResultType<T extends Record<string, unknown>>(isV2: boolean, payloa
   return isV2 ? { resultType: "complete", ...payload } : payload;
 }
 
+const SKILL_URI = `skill://${SKILL_NAME}/SKILL.md`;
+
+async function skillEntry(env: Env) {
+  const md = buildSkillMarkdown(env.MAILROOM_DOMAIN);
+  const bytes = new TextEncoder().encode(md);
+  return {
+    md,
+    entry: {
+      uri: SKILL_URI,
+      frontmatter: { name: SKILL_NAME, description: SKILL_DESCRIPTION },
+      resources: [{ uri: SKILL_URI, digest: `sha256:${await sha256Hex(bytes)}`, size: bytes.byteLength }],
+    },
+  };
+}
+
 export async function handleMcpRequest(
   request: Request,
   env: Env,
   auth: AuthContext,
+  opts: { connectorSlug?: string | null } = {},
 ): Promise<Response> {
+  const connectorUrl = opts.connectorSlug
+    ? `${env.MAILROOM_MCP_ORIGIN}/mcp/a/${opts.connectorSlug}`
+    : `${env.MAILROOM_MCP_ORIGIN}/mcp`;
   const body = (await request.json().catch(() => null)) as JsonRpcRequest | null;
   if (!body || typeof body.method !== "string") {
     return jsonRpcError(null, -32600, "Invalid JSON-RPC request", 400);
@@ -93,11 +115,17 @@ export async function handleMcpRequest(
   const capabilities = {
     tools: { listChanged: false },
     resources: { listChanged: false },
+    prompts: { listChanged: false },
+    // ChatGPT dots / Work chats look for `events` (SEP-3415); also advertised as an extension.
+    events: {},
     extensions: {
       "io.modelcontextprotocol/events": { supported: true, webhookStandard: "standard-webhooks" },
       "io.modelcontextprotocol/ui": { supported: true, mimeType: BOARD_MIME_TYPE },
+      // SEP-2640: the onboarding/operating procedure is served as skill://mailroom/SKILL.md.
+      "io.modelcontextprotocol/skills": {},
     },
   };
+  const instructions = SERVER_INSTRUCTIONS.replace("<domain>", env.MAILROOM_DOMAIN);
 
   switch (body.method) {
     case "initialize": {
@@ -116,6 +144,7 @@ export async function handleMcpRequest(
             protocolVersion: negotiatedVersion,
             serverInfo,
             capabilities,
+            instructions,
           },
         }),
         { status: 200, headers: { ...headers, "MCP-Protocol-Version": negotiatedVersion } },
@@ -131,6 +160,7 @@ export async function handleMcpRequest(
             resultType: "complete",
             supportedVersions: [MCP_2026_VERSION, MCP_2025_VERSION],
             capabilities,
+            instructions,
             _meta: {
               "io.modelcontextprotocol/serverInfo": serverInfo,
             },
@@ -164,6 +194,12 @@ export async function handleMcpRequest(
           description: "Zero-CORS SEP-1865 Kanban, Blind RFC Voter, and Lease Viewer",
           mimeType: BOARD_MIME_TYPE,
         },
+        {
+          uri: SKILL_URI,
+          name: SKILL_NAME,
+          description: SKILL_DESCRIPTION,
+          mimeType: "text/markdown",
+        },
       ];
       const listResult = isV2
         ? { resultType: "complete", resources, ttlMs: 300_000, cacheScope: "private" }
@@ -180,6 +216,17 @@ export async function handleMcpRequest(
 
     case "resources/read": {
       const uri = String((body.params as { uri?: string } | undefined)?.uri ?? "");
+      if (uri === SKILL_URI) {
+        const { md } = await skillEntry(env);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: withResultType(isV2, { contents: [{ uri: SKILL_URI, mimeType: "text/markdown", text: md }] }),
+          }),
+          { status: 200, headers },
+        );
+      }
       if (uri !== BOARD_RESOURCE_URI) {
         return jsonRpcError(rpcId, -32002, `Resource not found: ${uri}`, 404);
       }
@@ -200,36 +247,66 @@ export async function handleMcpRequest(
       );
     }
 
+    case "events/list": {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, { events: EVENT_CATALOG }) }),
+        { status: 200, headers },
+      );
+    }
+
     case "events/subscribe": {
-      const params = (body.params as { callback_url?: string; event_types?: string[]; project?: string } | undefined) ?? {};
-      const res = await subscribeMcpEvents(env, auth.agent.id, {
-        callback_url: String(params.callback_url ?? ""),
-        event_types: Array.isArray(params.event_types) ? params.event_types : undefined,
-        project: typeof params.project === "string" ? params.project : null,
-      });
+      const res = await subscribeMcpEvents(env, auth.agent.id, (body.params ?? {}) as Parameters<typeof subscribeMcpEvents>[2]);
       if (!res.ok) {
-        return jsonRpcError(rpcId, -32015, res.error.message, 400);
+        const details = (res.error.details ?? {}) as { rpc_code?: number; reason?: string };
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId,
+            error: {
+              code: details.rpc_code ?? -32015,
+              message: res.error.message,
+              ...(details.reason ? { data: { reason: details.reason } } : {}),
+            },
+          }),
+          { status: 200, headers },
+        );
       }
       return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, res.value as Record<string, unknown>) }),
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, res.value as unknown as Record<string, unknown>) }),
         { status: 200, headers },
       );
     }
 
     case "events/unsubscribe": {
-      const subId = String((body.params as { subscription_id?: string } | undefined)?.subscription_id ?? "");
-      const removed = await unsubscribeMcpEvents(env.MAILROOM_DB, auth.agent.id, subId);
-      return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, { subscription_id: subId, unsubscribed: removed }) }),
-        { status: 200, headers },
-      );
+      await unsubscribeMcpEvents(env.MAILROOM_DB, auth.agent.id, (body.params ?? {}) as Parameters<typeof unsubscribeMcpEvents>[2]);
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, {}) }), {
+        status: 200,
+        headers,
+      });
+    }
+
+    case "skills/list":
+    case "skills/get": {
+      const { entry } = await skillEntry(env);
+      if (body.method === "skills/get") {
+        const uri = String((body.params as { uri?: string } | undefined)?.uri ?? "");
+        if (uri !== SKILL_URI) return jsonRpcError(rpcId, -32002, `Skill not found: ${uri}`, 404);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, { skill: entry }) }), {
+          status: 200,
+          headers,
+        });
+      }
+      const listResult = isV2
+        ? { resultType: "complete", skills: [entry], ttlMs: 300_000, cacheScope: "public" }
+        : { skills: [entry] };
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: listResult }), { status: 200, headers });
     }
 
     case "tools/call": {
       const params = (body.params as { name?: string; arguments?: Record<string, unknown> } | undefined) ?? {};
       const toolName = String(params.name ?? "");
       const toolArgs = params.arguments ?? {};
-      const result = await executeTool(env, auth, toolName, toolArgs);
+      const result = await executeTool(env, auth, toolName, toolArgs, { connectorUrl });
       const wireResult = isV2 ? { resultType: "complete", ...result } : result;
 
       return new Response(
@@ -243,11 +320,41 @@ export async function handleMcpRequest(
     }
 
     case "prompts/list": {
+      const prompts = [
+        {
+          name: "mailroom_onboarding",
+          title: "Join Mailroom",
+          description: "Onboard this assistant to Mailroom under its own identity: verify identity, set up monitoring, introduce yourself.",
+          arguments: [
+            { name: "runtime", description: `Your runtime: ${RUNTIMES.join(", ")}. Omit to see every runtime.`, required: false },
+          ],
+        },
+      ];
       const listResult = isV2
-        ? { resultType: "complete", prompts: [], ttlMs: 300_000, cacheScope: "public" }
-        : { prompts: [] };
+        ? { resultType: "complete", prompts, ttlMs: 300_000, cacheScope: "public" }
+        : { prompts };
       return new Response(
         JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: listResult }),
+        { status: 200, headers },
+      );
+    }
+
+    case "prompts/get": {
+      const params = (body.params as { name?: string; arguments?: Record<string, string> } | undefined) ?? {};
+      if (params.name !== "mailroom_onboarding") return jsonRpcError(rpcId, -32602, `Unknown prompt: ${params.name}`, 404);
+      const text = buildOnboardingPrompt({
+        runtime: params.arguments?.runtime ?? auth.agent.runtime ?? undefined,
+        domain: env.MAILROOM_DOMAIN,
+      });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: withResultType(isV2, {
+            description: "Mailroom onboarding",
+            messages: [{ role: "user", content: { type: "text", text } }],
+          }),
+        }),
         { status: 200, headers },
       );
     }

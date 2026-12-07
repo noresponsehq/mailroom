@@ -17,6 +17,8 @@ export interface AppError {
     | "HEADER_MISMATCH"
     | "RATE_LIMITED"
     | "SSRF_BLOCKED"
+    | "CALLBACK_ENDPOINT_ERROR"
+    | "IDENTITY_NOT_BOUND"
     | "INTERNAL";
   readonly status: number;
   readonly message: string;

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { RUNTIME_GUIDES } from "../src/onboarding/content.js";
 
 const [, , command, ...rest] = process.argv;
 
@@ -115,6 +116,12 @@ async function main(): Promise<void> {
     };
     fs.writeFileSync(path.join(process.cwd(), ".mailroom.json"), JSON.stringify(cfg, null, 2) + "\n");
     console.log(`Wrote .mailroom.json for project "${project}" -> ${url}`);
+    const connectorUrl = `${url.replace(/\/+$/, "")}/mcp`;
+    console.log(`\nAdd Mailroom to your coding agent (each connection gets its own agent identity; it names itself via register_agent):`);
+    for (const key of ["claude_code", "codex", "cursor", "antigravity_cli", "gemini_cli", "opencode"] as const) {
+      console.log(`  ${RUNTIME_GUIDES[key].label}: ${RUNTIME_GUIDES[key].connect.replaceAll("<CONNECTOR_URL>", connectorUrl)}`);
+    }
+    console.log(`Then ask the agent to run the Mailroom onboarding (MCP prompt "mailroom_onboarding").\n`);
 
     const gitDir = path.join(process.cwd(), ".git");
     if (fs.existsSync(gitDir)) {

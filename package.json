@@ -16,7 +16,8 @@
     "test:watch": "vitest",
     "verify": "npm run typecheck && npm test && npm run build && node scripts/verify-all.mjs",
     "db:migrate:local": "wrangler d1 migrations apply MAILROOM_DB --local",
-    "db:migrate:remote": "wrangler d1 migrations apply MAILROOM_DB --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply MAILROOM_DB --remote",
+    "gen:prompts": "esbuild scripts/gen-prompts.ts --bundle --platform=node --format=esm --outfile=dist/gen-prompts.mjs --log-level=warning && node dist/gen-prompts.mjs"
   },
   "repository": {
     "type": "git",

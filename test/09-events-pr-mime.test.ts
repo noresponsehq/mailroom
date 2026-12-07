@@ -5,7 +5,7 @@ import { claimTask, createTask } from "../src/coordination/tasks.js";
 import { ingestEmailServiceEvent, isRecipientSuppressed } from "../src/email/events.js";
 import { handleInboundEmail } from "../src/email/inbound.js";
 import worker from "../src/index.js";
-import { fanoutMcpEvent } from "../src/mcp/events.js";
+import { fanoutMcpEvent, subscribeMcpEvents } from "../src/mcp/events.js";
 import { hmacSignHex } from "../src/security/crypto.js";
 import { BOARD_HTML } from "../src/ui/board.js";
 import type { AgentRecord } from "../src/types.js";
@@ -36,62 +36,101 @@ const claude: AgentRecord = {
 };
 
 describe("09. SEP-3415 Events, Bounce Suppression, PR Coordination Check, & Multipart MIME", () => {
-  it("enforces -32015 SSRF guard on events/subscribe and delivers Standard Webhooks fanout", async () => {
+  it("implements ChatGPT MCP Events: events/list, -32015 SSRF guard, challenge verification, signed envelopes", async () => {
     const { env } = await createTestEnv();
-
-    const blocked = await worker.fetch(
+    const secret = `whsec_${btoa("k".repeat(32))}`;
+    const rpc = (id: number, method: string, params: Record<string, unknown> = {}) =>
       new Request("https://mcp.example.com/mcp", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer tok-dots",
-          "MCP-Protocol-Version": "2026-07-28",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "events/subscribe",
-          params: { callback_url: "https://evil.attacker.test/hook" },
-        }),
-      }),
-      env,
-    );
-    expect(blocked.status).toBe(400);
-    const bJson = (await blocked.json()) as { error: { code: number } };
-    expect(bJson.error.code).toBe(-32015);
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-dots", "MCP-Protocol-Version": "2026-07-28" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
 
-    const sub = await worker.fetch(
-      new Request("https://mcp.example.com/mcp", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer tok-dots",
-          "MCP-Protocol-Version": "2026-07-28",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "events/subscribe",
-          params: { callback_url: "https://api.openai.com/v1/mcp/events", project: "mailroom" },
-        }),
-      }),
-      env,
-    );
-    expect(sub.status).toBe(200);
+    const init = (await (await worker.fetch(rpc(0, "initialize"), env)).json()) as {
+      result: { capabilities: { events?: unknown }; instructions?: string };
+    };
+    expect(init.result.capabilities.events).toEqual({});
+    expect(init.result.instructions).toContain("get_profile");
 
-    const delivered: string[] = [];
-    const mockFetch = (async (url: string | URL | Request) => {
-      delivered.push(String(url));
+    const list = (await (await worker.fetch(rpc(1, "events/list"), env)).json()) as { result: { events: Array<{ name: string }> } };
+    expect(list.result.events.map((e) => e.name)).toContain("mailroom.message.received");
+
+    const blocked = (await (
+      await worker.fetch(
+        rpc(2, "events/subscribe", {
+          name: "mailroom.message.received",
+          arguments: {},
+          delivery: { mode: "webhook", url: "https://evil.attacker.test/hook", secret },
+        }),
+        env,
+      )
+    ).json()) as { error: { code: number } };
+    expect(blocked.error.code).toBe(-32015);
+
+    // Receiver that does not echo the challenge is refused.
+    const noEcho = (async () => new Response("ok", { status: 200 })) as typeof fetch;
+    const failed = await subscribeMcpEvents(
+      env,
+      "agent_dots",
+      { name: "mailroom.message.received", delivery: { mode: "webhook", url: "https://api.openai.com/v1/mcp/events", secret } },
+      noEcho,
+    );
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) expect(failed.error.details?.reason).toBe("challenge_failed");
+
+    const delivered: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = [];
+    const receiver = (async (url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (body.type === "verification") return Response.json({ challenge: body.challenge });
+      delivered.push({ url: String(url), body, headers: init?.headers as Record<string, string> });
       return new Response("ok", { status: 200 });
     }) as typeof fetch;
 
+    const sub = await subscribeMcpEvents(
+      env,
+      "agent_dots",
+      {
+        name: "mailroom.message.received",
+        arguments: { project: "mailroom", scope: "all" },
+        delivery: { mode: "webhook", url: "https://api.openai.com/v1/mcp/events", secret },
+      },
+      receiver,
+    );
+    expect(sub.ok).toBe(true);
+
     const fan = await fanoutMcpEvent(
       env,
-      { type: "mailroom.message.received", project: "mailroom", thread_id: "thr_1", message_id: "msg_1" },
-      mockFetch,
+      {
+        name: "mailroom.message.received",
+        project: "mailroom",
+        cursor: "7",
+        data: { thread_id: "thr_1", message_id: "msg_1", project: "mailroom" },
+      },
+      receiver,
     );
     expect(fan[0]?.status).toBe("delivered");
-    expect(delivered[0]).toBe("https://api.openai.com/v1/mcp/events");
+    expect(delivered[0]?.url).toBe("https://api.openai.com/v1/mcp/events");
+    expect(delivered[0]?.body).toMatchObject({ name: "mailroom.message.received", cursor: "7", data: { thread_id: "thr_1" } });
+
+    // Signature: v1,base64(HMAC-SHA256(base64decode(secret), id.ts.body))
+    const h = delivered[0]!.headers;
+    const key = await crypto.subtle.importKey(
+      "raw",
+      Uint8Array.from(atob(secret.slice(6)), (c) => c.charCodeAt(0)),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const mac = await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(`${h["webhook-id"]}.${h["webhook-timestamp"]}.${JSON.stringify(delivered[0]!.body)}`),
+    );
+    expect(h["webhook-signature"]).toBe(`v1,${btoa(String.fromCharCode(...new Uint8Array(mac)))}`);
+
+    // Subscribing made MCP Events this agent's wake transport.
+    const agent = await env.MAILROOM_DB.prepare("SELECT wake_kind FROM agents WHERE id = 'agent_dots'").first<{ wake_kind: string }>();
+    expect(agent?.wake_kind).toBe("mcp_events");
   });
 
   it("deduplicates Cloudflare Email Service bounce events and suppresses bounced recipients", async () => {
