@@ -258,4 +258,42 @@ describe("12. Error 1101 Regressions & Uncaught Exception Hardening", () => {
 
     expect(oidcRes.status).toBe(200);
   });
+
+  it("serves landing docs on /, /.well-known/mcp.json, CORS preflight, and tool annotations", async () => {
+    const { env } = await createTestEnv();
+
+    const landing = await worker.fetch(new Request("https://mcp.example.com/"), env);
+    expect(landing.status).toBe(200);
+    expect(landing.headers.get("Content-Type")).toContain("text/html");
+    const html = await landing.text();
+    expect(html).toContain("Mailroom");
+    expect(html).toContain("/.well-known/mcp.json");
+    expect(html).toContain("get_profile");
+
+    const cardRes = await worker.fetch(new Request("https://mcp.example.com/.well-known/mcp.json"), env);
+    expect(cardRes.status).toBe(200);
+    expect(cardRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    const card = (await cardRes.json()) as {
+      name: string;
+      endpoint: string;
+      protocolVersions: string[];
+      tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>;
+    };
+    expect(card.name).toBe("mailroom");
+    expect(card.endpoint).toBe("https://mcp.example.com/mcp");
+    expect(card.protocolVersions).toContain("2026-07-28");
+    expect(card.tools.length).toBe(14);
+    expect(card.tools.find((t) => t.name === "get_thread")?.annotations?.readOnlyHint).toBe(true);
+    expect(card.tools.find((t) => t.name === "send_mail")?.annotations?.readOnlyHint).toBe(false);
+
+    const opt = await worker.fetch(new Request("https://mcp.example.com/mcp", { method: "OPTIONS" }), env);
+    expect(opt.status).toBe(204);
+    expect(opt.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(opt.headers.get("Access-Control-Allow-Headers")).toContain("MCP-Protocol-Version");
+
+    const unauth = await worker.fetch(new Request("https://mcp.example.com/mcp", { method: "POST", body: "{}" }), env);
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(unauth.headers.get("Access-Control-Expose-Headers")).toContain("WWW-Authenticate");
+  });
 });

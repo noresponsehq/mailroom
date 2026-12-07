@@ -22,6 +22,7 @@ import { fanoutMcpEvent } from "./mcp/events.js";
 import { handleMcpRequest } from "./mcp/server.js";
 import { hmacVerifyHex } from "./security/crypto.js";
 import { BRAND_ICON_SVG, getBrandIconPngBytes } from "./ui/brand.js";
+import { buildMcpServerCard, renderLandingHtml } from "./ui/landing.js";
 import { dispatchAgentWake, triggerP0Fallbacks } from "./wake/dispatcher.js";
 import {
   INTEGRITY,
@@ -35,6 +36,21 @@ import {
 
 const MAX_INLINE_ATTACH_BYTES = 15 * 1024 * 1024;
 const MAX_INLINE_ATTACH_COUNT = 32;
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name",
+  "Access-Control-Expose-Headers": "MCP-Protocol-Version, Mcp-Session-Id, WWW-Authenticate",
+};
+
+function withCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
 
 function logWorkerError(handler: string, err: unknown, extra: Record<string, unknown> = {}): void {
   const e = err instanceof Error ? err : new Error(String(err));
@@ -53,26 +69,47 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
     const url = new URL(request.url);
     const { pathname } = url;
 
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: { ...CORS_HEADERS, "Access-Control-Max-Age": "86400" },
+      });
+    }
+
+    if (request.method === "GET" && pathname === "/") {
+      const accept = request.headers.get("accept") ?? "";
+      if (accept.includes("application/json") && !accept.includes("text/html")) {
+        return withCors(Response.json(buildMcpServerCard(env)));
+      }
+      return new Response(renderLandingHtml(env), {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=300" },
+      });
+    }
+
+    if (request.method === "GET" && (pathname === "/.well-known/mcp.json" || pathname === "/.well-known/mcp/server-card.json")) {
+      return withCors(Response.json(buildMcpServerCard(env)));
+    }
+
     if (request.method === "GET" && pathname === "/health") {
-      return Response.json({ ok: true, service: "mailroom", version: "0.4.0" });
+      return withCors(Response.json({ ok: true, service: "mailroom", version: "0.4.0" }));
     }
 
     if (request.method === "GET" && (pathname === "/icon.svg" || pathname === "/brand/icon.svg" || pathname === "/favicon.ico")) {
-      return new Response(BRAND_ICON_SVG, {
+      return withCors(new Response(BRAND_ICON_SVG, {
         headers: {
           "Content-Type": "image/svg+xml; charset=utf-8",
           "Cache-Control": "public, max-age=86400",
         },
-      });
+      }));
     }
 
     if (request.method === "GET" && (pathname === "/icon.png" || pathname === "/brand/icon.png")) {
-      return new Response(getBrandIconPngBytes() as BodyInit, {
+      return withCors(new Response(getBrandIconPngBytes() as BodyInit, {
         headers: {
           "Content-Type": "image/png",
           "Cache-Control": "public, max-age=86400",
         },
-      });
+      }));
     }
 
     if (
@@ -80,7 +117,7 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       (pathname === "/.well-known/oauth-protected-resource" ||
         pathname === "/.well-known/oauth-protected-resource/mcp")
     ) {
-      return Response.json(protectedResourceMetadata(env));
+      return withCors(Response.json(protectedResourceMetadata(env)));
     }
 
     if (
@@ -88,11 +125,11 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       (pathname === "/.well-known/oauth-authorization-server" ||
         pathname === "/.well-known/openid-configuration")
     ) {
-      return Response.json(authorizationServerMetadata(env));
+      return withCors(Response.json(authorizationServerMetadata(env)));
     }
 
     if (request.method === "POST" && pathname === "/oauth/register") {
-      return handleOAuthRegister(request, env);
+      return withCors(await handleOAuthRegister(request, env));
     }
 
     if (request.method === "GET" && pathname === "/oauth/authorize") {
@@ -100,7 +137,7 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
     }
 
     if (request.method === "POST" && pathname === "/oauth/token") {
-      return handleOAuthToken(request, env);
+      return withCors(await handleOAuthToken(request, env));
     }
 
     if (request.method === "GET" && pathname === "/oauth/userinfo") {
@@ -124,18 +161,18 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
 
     if (request.method === "POST" && pathname === "/mcp") {
       const auth = await authenticateRequest(request, env);
-      if (!auth) return unauthorizedResponse(env);
-      return handleMcpRequest(request, env, auth);
+      if (!auth) return withCors(unauthorizedResponse(env));
+      return withCors(await handleMcpRequest(request, env, auth));
     }
 
     if (request.method === "GET" && pathname === "/mcp") {
-      return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST, DELETE" } });
+      return withCors(new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST, DELETE, OPTIONS" } }));
     }
 
     if (request.method === "DELETE" && pathname === "/mcp") {
       const auth = await authenticateRequest(request, env);
-      if (!auth) return unauthorizedResponse(env);
-      return new Response(null, { status: 204 });
+      if (!auth) return withCors(unauthorizedResponse(env));
+      return withCors(new Response(null, { status: 204 }));
     }
 
     if (request.method === "GET" && pathname === "/.well-known/jmap") {

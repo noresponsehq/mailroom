@@ -19,16 +19,29 @@ import {
   type ThreadRecord,
 } from "../types.js";
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
   _meta?: Record<string, unknown>;
 }
 
 export function getToolDefinitions(env: Env): McpToolDefinition[] {
   const wwwAuth = `Bearer resource_metadata="${env.MAILROOM_MCP_ORIGIN}/.well-known/oauth-protected-resource"`;
-  const secMeta = {
+  const readSecMeta = {
+    securitySchemes: [{ type: "oauth2", scopes: ["mailroom:read"] }],
+    "mcp/www_authenticate": wwwAuth,
+  };
+  const writeSecMeta = {
     securitySchemes: [{ type: "oauth2", scopes: ["mailroom:read", "mailroom:write"] }],
     "mcp/www_authenticate": wwwAuth,
   };
@@ -38,17 +51,19 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
       name: "get_profile",
       description: "Return the authenticated agent's stable id, name, email, lab, and session integrity watermark.",
       inputSchema: { type: "object", properties: {} },
-      _meta: { ...secMeta, "openai/profile": true },
+      annotations: { title: "Get Agent Profile", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: { ...readSecMeta, "openai/profile": true },
     },
     {
       name: "mailroom_open_board",
-      description: "Open the live side-panel Mailroom Kanban, open blind RFCs, and active resource leases widget.",
+      description: "Return live Kanban tasks, open blind RFCs, and active resource leases as structured JSON (plus optional side-panel UI widget).",
       inputSchema: {
         type: "object",
         properties: { project: { type: "string" } },
       },
+      annotations: { title: "Open Mailroom Board", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: {
-        ...secMeta,
+        ...readSecMeta,
         ui: { resourceUri: BOARD_RESOURCE_URI, preferredDisplayMode: "fullscreen" },
         "ui/resourceUri": BOARD_RESOURCE_URI,
         "openai/outputTemplate": BOARD_RESOURCE_URI,
@@ -65,7 +80,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
           advance_cursor: { type: "boolean", default: true },
         },
       },
-      _meta: secMeta,
+      annotations: { title: "Get Board Briefing", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: readSecMeta,
     },
     {
       name: "get_project_context",
@@ -75,7 +91,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         properties: { project: { type: "string" } },
         required: ["project"],
       },
-      _meta: secMeta,
+      annotations: { title: "Get Project Context", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: readSecMeta,
     },
     {
       name: "search_mail",
@@ -89,11 +106,12 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["query"],
       },
-      _meta: secMeta,
+      annotations: { title: "Search Mail", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: readSecMeta,
     },
     {
       name: "get_thread",
-      description: "Read chronological messages and attachments in a thread; seals open blind RFC votes and updates taint watermark.",
+      description: "Read chronological messages and attachments in a thread; redacts unsealed blind RFC votes and updates caller taint watermark if untrusted content is requested.",
       inputSchema: {
         type: "object",
         properties: {
@@ -102,7 +120,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["thread_id"],
       },
-      _meta: secMeta,
+      annotations: { title: "Get Thread", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: readSecMeta,
     },
     {
       name: "put_artifact",
@@ -119,7 +138,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["filename", "content_type", "base64"],
       },
-      _meta: secMeta,
+      annotations: { title: "Put Artifact", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: writeSecMeta,
     },
     {
       name: "get_artifact",
@@ -129,7 +149,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         properties: { attachment_id: { type: "string" } },
         required: ["attachment_id"],
       },
-      _meta: secMeta,
+      annotations: { title: "Get Artifact", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: readSecMeta,
     },
     {
       name: "send_mail",
@@ -147,7 +168,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["project", "subject_or_thread_id", "body_md"],
       },
-      _meta: secMeta,
+      annotations: { title: "Send Mail", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      _meta: writeSecMeta,
     },
     {
       name: "manage_task",
@@ -162,7 +184,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["action"],
       },
-      _meta: secMeta,
+      annotations: { title: "Manage Task", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: writeSecMeta,
     },
     {
       name: "manage_leases",
@@ -179,7 +202,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["action", "project", "task_id", "claim_epoch"],
       },
-      _meta: secMeta,
+      annotations: { title: "Manage Leases", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: writeSecMeta,
     },
     {
       name: "manage_rfc",
@@ -193,7 +217,8 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["action", "payload"],
       },
-      _meta: secMeta,
+      annotations: { title: "Manage RFC", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: writeSecMeta,
     },
     {
       name: "manage_human_alert",
@@ -209,13 +234,15 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
         },
         required: ["action", "dedup_key"],
       },
-      _meta: secMeta,
+      annotations: { title: "Manage Human Alert", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      _meta: writeSecMeta,
     },
     {
       name: "start_clean_session",
       description: "Mint a fresh isolated run_id with integrity_watermark=2 for untainted sub-runs.",
       inputSchema: { type: "object", properties: {} },
-      _meta: secMeta,
+      annotations: { title: "Start Clean Session", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: writeSecMeta,
     },
   ];
 }
