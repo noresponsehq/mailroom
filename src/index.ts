@@ -21,6 +21,7 @@ import { buildAppleMobileConfig, handleJmapRequest, jmapSessionDocument } from "
 import { fanoutMcpEvent } from "./mcp/events.js";
 import { handleMcpRequest } from "./mcp/server.js";
 import { hmacVerifyHex } from "./security/crypto.js";
+import { BRAND_ICON_SVG, getBrandIconPngBytes } from "./ui/brand.js";
 import { dispatchAgentWake, triggerP0Fallbacks } from "./wake/dispatcher.js";
 import {
   INTEGRITY,
@@ -56,6 +57,24 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       return Response.json({ ok: true, service: "mailroom", version: "0.4.0" });
     }
 
+    if (request.method === "GET" && (pathname === "/icon.svg" || pathname === "/brand/icon.svg" || pathname === "/favicon.ico")) {
+      return new Response(BRAND_ICON_SVG, {
+        headers: {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": "public, max-age=86400",
+        },
+      });
+    }
+
+    if (request.method === "GET" && (pathname === "/icon.png" || pathname === "/brand/icon.png")) {
+      return new Response(getBrandIconPngBytes() as BodyInit, {
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=86400",
+        },
+      });
+    }
+
     if (
       request.method === "GET" &&
       (pathname === "/.well-known/oauth-protected-resource" ||
@@ -64,7 +83,11 @@ async function handleFetchInternal(request: Request, env: Env): Promise<Response
       return Response.json(protectedResourceMetadata(env));
     }
 
-    if (request.method === "GET" && pathname === "/.well-known/oauth-authorization-server") {
+    if (
+      request.method === "GET" &&
+      (pathname === "/.well-known/oauth-authorization-server" ||
+        pathname === "/.well-known/openid-configuration")
+    ) {
       return Response.json(authorizationServerMetadata(env));
     }
 

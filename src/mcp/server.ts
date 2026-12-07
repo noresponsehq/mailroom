@@ -15,18 +15,25 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+function withResultType<T extends Record<string, unknown>>(isV2: boolean, payload: T): T & { resultType?: "complete" } {
+  return isV2 ? { resultType: "complete", ...payload } : payload;
+}
+
 export async function handleMcpRequest(
   request: Request,
   env: Env,
   auth: AuthContext,
 ): Promise<Response> {
-  const versionHeader = request.headers.get("mcp-protocol-version") ?? "";
-  const isV2 = versionHeader === MCP_2026_VERSION;
-
   const body = (await request.json().catch(() => null)) as JsonRpcRequest | null;
   if (!body || typeof body.method !== "string") {
     return jsonRpcError(null, -32600, "Invalid JSON-RPC request", 400);
   }
+
+  const versionHeader = request.headers.get("mcp-protocol-version") ?? "";
+  const metaVersion = String(
+    ((body.params as { _meta?: Record<string, unknown> } | undefined)?._meta?.["io.modelcontextprotocol/protocolVersion"]) ?? "",
+  );
+  const isV2 = versionHeader === MCP_2026_VERSION || metaVersion === MCP_2026_VERSION || body.method === "server/discover";
 
   const rpcId = body.id ?? null;
 
@@ -66,15 +73,28 @@ export async function handleMcpRequest(
 
   const serverInfo = {
     name: "mailroom",
+    title: "Mailroom",
     version: "0.4.0",
+    websiteUrl: env.MAILROOM_MCP_ORIGIN,
+    icons: [
+      {
+        src: `${env.MAILROOM_MCP_ORIGIN}/icon.png`,
+        mimeType: "image/png",
+        sizes: ["1024x1024"],
+      },
+      {
+        src: `${env.MAILROOM_MCP_ORIGIN}/icon.svg`,
+        mimeType: "image/svg+xml",
+        sizes: ["any"],
+      },
+    ],
   };
 
   const capabilities = {
     tools: { listChanged: false },
     resources: { listChanged: false },
-    events: { supported: true, webhookStandard: "standard-webhooks" },
     extensions: {
-      "io.modelcontextprotocol/events": { supported: true },
+      "io.modelcontextprotocol/events": { supported: true, webhookStandard: "standard-webhooks" },
       "io.modelcontextprotocol/ui": { supported: true, mimeType: BOARD_MIME_TYPE },
     },
   };
@@ -108,17 +128,14 @@ export async function handleMcpRequest(
           jsonrpc: "2.0",
           id: rpcId,
           result: {
-            protocolVersion: MCP_2026_VERSION,
-            serverInfo,
+            resultType: "complete",
+            supportedVersions: [MCP_2026_VERSION, MCP_2025_VERSION],
             capabilities,
-            tools: getToolDefinitions(env),
-            resources: [
-              {
-                uri: BOARD_RESOURCE_URI,
-                name: "Mailroom Live Board",
-                mimeType: BOARD_MIME_TYPE,
-              },
-            ],
+            _meta: {
+              "io.modelcontextprotocol/serverInfo": serverInfo,
+            },
+            ttlMs: 3_600_000,
+            cacheScope: "public",
           },
         }),
         { status: 200, headers },
@@ -126,31 +143,36 @@ export async function handleMcpRequest(
     }
 
     case "tools/list": {
+      const listResult = isV2
+        ? { resultType: "complete", tools: getToolDefinitions(env), ttlMs: 300_000, cacheScope: "private" }
+        : { tools: getToolDefinitions(env) };
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: rpcId,
-          result: { tools: getToolDefinitions(env) },
+          result: listResult,
         }),
         { status: 200, headers },
       );
     }
 
     case "resources/list": {
+      const resources = [
+        {
+          uri: BOARD_RESOURCE_URI,
+          name: "Mailroom Live Board",
+          description: "Zero-CORS SEP-1865 Kanban, Blind RFC Voter, and Lease Viewer",
+          mimeType: BOARD_MIME_TYPE,
+        },
+      ];
+      const listResult = isV2
+        ? { resultType: "complete", resources, ttlMs: 300_000, cacheScope: "private" }
+        : { resources };
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: rpcId,
-          result: {
-            resources: [
-              {
-                uri: BOARD_RESOURCE_URI,
-                name: "Mailroom Live Board",
-                description: "Zero-CORS SEP-1865 Kanban, Blind RFC Voter, and Lease Viewer",
-                mimeType: BOARD_MIME_TYPE,
-              },
-            ],
-          },
+          result: listResult,
         }),
         { status: 200, headers },
       );
@@ -161,19 +183,18 @@ export async function handleMcpRequest(
       if (uri !== BOARD_RESOURCE_URI) {
         return jsonRpcError(rpcId, -32002, `Resource not found: ${uri}`, 404);
       }
+      const contents = [
+        {
+          uri: BOARD_RESOURCE_URI,
+          mimeType: BOARD_MIME_TYPE,
+          text: BOARD_HTML,
+        },
+      ];
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: rpcId,
-          result: {
-            contents: [
-              {
-                uri: BOARD_RESOURCE_URI,
-                mimeType: BOARD_MIME_TYPE,
-                text: BOARD_HTML,
-              },
-            ],
-          },
+          result: withResultType(isV2, { contents }),
         }),
         { status: 200, headers },
       );
@@ -189,14 +210,17 @@ export async function handleMcpRequest(
       if (!res.ok) {
         return jsonRpcError(rpcId, -32015, res.error.message, 400);
       }
-      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: res.value }), { status: 200, headers });
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, res.value as Record<string, unknown>) }),
+        { status: 200, headers },
+      );
     }
 
     case "events/unsubscribe": {
       const subId = String((body.params as { subscription_id?: string } | undefined)?.subscription_id ?? "");
       const removed = await unsubscribeMcpEvents(env.MAILROOM_DB, auth.agent.id, subId);
       return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { subscription_id: subId, unsubscribed: removed } }),
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, { subscription_id: subId, unsubscribed: removed }) }),
         { status: 200, headers },
       );
     }
@@ -219,21 +243,30 @@ export async function handleMcpRequest(
     }
 
     case "prompts/list": {
+      const listResult = isV2
+        ? { resultType: "complete", prompts: [], ttlMs: 300_000, cacheScope: "public" }
+        : { prompts: [] };
       return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { prompts: [] } }),
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: listResult }),
         { status: 200, headers },
       );
     }
 
     case "resources/templates/list": {
+      const listResult = isV2
+        ? { resultType: "complete", resourceTemplates: [], ttlMs: 300_000, cacheScope: "public" }
+        : { resourceTemplates: [] };
       return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { resourceTemplates: [] } }),
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: listResult }),
         { status: 200, headers },
       );
     }
 
     case "ping": {
-      return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: {} }), { status: 200, headers });
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: withResultType(isV2, {}) }),
+        { status: 200, headers },
+      );
     }
 
     default:

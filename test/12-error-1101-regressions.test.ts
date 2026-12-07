@@ -174,4 +174,88 @@ describe("12. Error 1101 Regressions & Uncaught Exception Hardening", () => {
     expect(templates.status).toBe(200);
     expect(((await templates.json()) as { result: { resourceTemplates: unknown[] } }).result.resourceTemplates).toEqual([]);
   });
+
+  it("returns spec-compliant MCP 2026-07-28 server/discover, resultType:'complete', icons, and logo endpoints", async () => {
+    const { env } = await createTestEnv();
+
+    const discover = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-claude",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "server/discover",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "discover-1",
+          method: "server/discover",
+          params: {
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": { name: "openai-mcp", version: "1.0.0" },
+            },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(discover.status).toBe(200);
+    const dJson = (await discover.json()) as {
+      result: {
+        resultType: string;
+        supportedVersions: string[];
+        capabilities: Record<string, unknown>;
+        _meta: { "io.modelcontextprotocol/serverInfo": { name: string; title: string; icons: Array<{ src: string; mimeType: string }> } };
+        ttlMs: number;
+        cacheScope: string;
+      };
+    };
+    expect(dJson.result.resultType).toBe("complete");
+    expect(dJson.result.supportedVersions).toContain("2026-07-28");
+    expect(dJson.result.ttlMs).toBeGreaterThan(0);
+    expect(dJson.result.cacheScope).toBe("public");
+    const info = dJson.result._meta["io.modelcontextprotocol/serverInfo"];
+    expect(info.name).toBe("mailroom");
+    expect(info.title).toBe("Mailroom");
+    expect(info.icons.map((i) => i.src)).toEqual([
+      "https://mcp.example.com/icon.png",
+      "https://mcp.example.com/icon.svg",
+    ]);
+
+    const toolsV2 = await worker.fetch(
+      new Request("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-claude",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "tools/list",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "tools-1", method: "tools/list" }),
+      }),
+      env,
+    );
+    expect(toolsV2.status).toBe(200);
+    const tJson = (await toolsV2.json()) as { result: { resultType: string; tools: unknown[] } };
+    expect(tJson.result.resultType).toBe("complete");
+    expect(tJson.result.tools.length).toBeGreaterThan(0);
+
+    const [svgRes, pngRes, oidcRes] = await Promise.all([
+      worker.fetch(new Request("https://mcp.example.com/icon.svg"), env),
+      worker.fetch(new Request("https://mcp.example.com/icon.png"), env),
+      worker.fetch(new Request("https://mcp.example.com/.well-known/openid-configuration"), env),
+    ]);
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get("Content-Type")).toContain("image/svg+xml");
+    expect(await svgRes.text()).toContain("<svg");
+
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("Content-Type")).toBe("image/png");
+    const pngHead = new Uint8Array(await pngRes.arrayBuffer()).slice(0, 4);
+    expect(Array.from(pngHead)).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+    expect(oidcRes.status).toBe(200);
+  });
 });
