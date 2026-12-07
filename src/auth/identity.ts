@@ -1,4 +1,3 @@
-import { randomId } from "../security/crypto.js";
 import type { AgentRecord, Env, IdentityStatus } from "../types.js";
 
 /**
@@ -7,15 +6,12 @@ import type { AgentRecord, Env, IdentityStatus } from "../types.js";
  * The human owner is never an agent. Every connected assistant gets its own agent record
  * with an address `<slug>@MAILROOM_DOMAIN`:
  *
- * 1. Auto-detect + self-register (default, `/mcp`): every connector connection (OAuth client_id +
- *    redirect_uri) is bound to its own agent. The client family (ChatGPT, Claude, Gemini, ...) is
- *    inferred from the redirect host / CIMD client_id / client_name, the agent starts `unbound`
- *    with a placeholder address, and the assistant claims its own name with `register_agent`.
- *    Two ChatGPT accounts therefore get two agents. When a new connection arrives while agents
- *    of the same family already exist, the owner picks "this is Dot" or "new agent" once.
- *    Refresh tokens keep the binding across token expiry without re-authorizing.
- * 2. Optional pinned URL `/mcp/a/<slug>`: the OAuth `resource` names the agent outright
- *    (useful for clients that re-register on every connection).
+ * 1. Owner picks at sign-in (`/mcp`): the OAuth consent page lists every agent plus "New agent"
+ *    (name, address, lab, runtime). The connection (OAuth client_id + redirect_uri) is bound to the
+ *    chosen agent, so the assistant is fully identified before its first tool call and never has
+ *    to register itself. Two ChatGPT accounts can be two agents (Dot, Dot Work). The client family
+ *    is inferred only to suggest defaults. Refresh tokens keep the binding without re-authorizing.
+ * 2. Optional pinned URL `/mcp/a/<slug>`: preselects that agent (or prefills "New agent").
  * 3. Static bearer tokens (`BEARER_TOKENS_JSON`) for clients that cannot do OAuth (e.g. Meta Muse).
  *
  * A Cloudflare Access browser session with no bearer token resolves to the read-only
@@ -143,118 +139,139 @@ export function identityStatusOf(env: Env, agent: AgentRecord): IdentityStatus {
   return agent.identity_status ?? "bound";
 }
 
-export type AuthorizeResolution =
-  | { kind: "agent"; agent: AgentRecord; created: boolean }
-  | { kind: "choose"; candidates: AgentRecord[]; hint: ClientHint };
+export interface PickerContext {
+  /** Every agent the owner can bind this connection to (bound, not the owner), most relevant first. */
+  candidates: AgentRecord[];
+  /** Agent id to preselect, "new", or null to make the owner choose. */
+  preselect: string | null;
+  hint: ClientHint;
+  suggested: { slug: string; name: string };
+}
+
+const DEFAULT_SLUGS: Record<string, string> = {
+  chatgpt: "dot",
+  claude: "claude",
+  "claude-code": "claude-code",
+  gemini: "gemini",
+  "gemini-cli": "gemini-cli",
+  antigravity: "agy",
+  cursor: "cursor",
+  codex: "codex",
+  opencode: "opencode",
+  muse: "muse",
+};
 
 /**
- * Resolve (or create) the agent an OAuth authorization is for. Never returns the owner's email.
- *
- * - Explicit slug (`/mcp/a/<slug>` or `agent_name=`): that agent, created bound if new.
- * - Same connection as before (same client_id + redirect_uri): the agent bound to it.
- * - `choice` = an agent id from the candidates, or "new".
- * - First connection of this client family: a new `unbound` agent that names itself via register_agent.
- * - Otherwise (a new connection while agents of the same family exist, e.g. a second ChatGPT
- *   account or a reconnected Claude connector): ask the owner which agent this is.
+ * Everything the sign-in page needs. The owner always picks the identity when connecting an
+ * assistant: an existing agent (preselected when this same connection was bound before, or when
+ * the connector URL pins `/mcp/a/<slug>`) or a new one with a name they type.
  */
-export async function resolveAgentForAuthorize(
+export async function buildPickerContext(
+  env: Env,
+  p: { ownerKey: string; slug: string | null; hint: ClientHint; connectionKey: string },
+): Promise<PickerContext> {
+  const db = env.MAILROOM_DB;
+  const rows =
+    (
+      await db
+        .prepare(
+          `SELECT a.*, b.connection_key AS _bound_here FROM agents a
+           LEFT JOIN agent_bindings b ON b.agent_id = a.id AND b.owner_key = ?1 AND b.connection_key = ?2
+           WHERE COALESCE(a.identity_status, 'bound') = 'bound' AND a.id != ?3
+           ORDER BY (b.connection_key IS NOT NULL) DESC, (COALESCE(a.client_family, '') = ?4) DESC, a.name ASC
+           LIMIT 100`,
+        )
+        .bind(p.ownerKey, p.connectionKey, OWNER_CONSOLE_AGENT_ID, p.hint.family)
+        .all<AgentRecord & { _bound_here: string | null }>()
+    ).results ?? [];
+  const candidates = rows.filter((a) => !isOwnerEmail(env, a.email) && a.lab !== "cloudflare_access");
+
+  let preselect: string | null = null;
+  if (p.slug) {
+    const email = agentEmailForSlug(env, p.slug);
+    preselect = candidates.find((a) => a.email.toLowerCase() === email)?.id ?? "new";
+  } else {
+    preselect = candidates.find((a) => a._bound_here)?.id ?? null;
+    if (!preselect && !candidates.some((a) => a.client_family === p.hint.family)) preselect = "new";
+  }
+  for (const a of candidates) delete (a as { _bound_here?: unknown })._bound_here;
+
+  const taken = new Set(candidates.map((a) => a.email.split("@")[0]!.toLowerCase()));
+  const base = p.slug ?? DEFAULT_SLUGS[p.hint.family] ?? "agent";
+  let slug = base;
+  for (let n = 2; taken.has(slug) && n < 100; n++) slug = `${base}-${n}`;
+  return { candidates, preselect, hint: p.hint, suggested: { slug, name: titleCase(slug) } };
+}
+
+export type PickerChoice =
+  | { kind: "existing"; agentId: string }
+  | { kind: "new"; slug: string; name: string; lab: string; runtime: string };
+
+export class PickerError extends Error {}
+
+/** Bind this connection to the agent the owner picked (creating it if new). Never the owner's identity. */
+export async function bindPickedAgent(
   env: Env,
   p: {
     ownerKey: string;
     ownerEmail: string | null;
-    slug: string | null;
     hint: ClientHint;
     connectionKey: string;
-    choice?: string | null;
+    choice: PickerChoice;
+    /** Set when the connector URL is `/mcp/a/<slug>`: its tokens only work there, so the agent must match. */
+    slug?: string | null;
   },
-): Promise<AuthorizeResolution> {
+): Promise<AgentRecord> {
   const db = env.MAILROOM_DB;
   const now = Date.now();
-
-  const bindConnection = (agentId: string) =>
+  const bind = (agentId: string, family: string) =>
     db
       .prepare(
         "INSERT OR REPLACE INTO agent_bindings (owner_key, connection_key, client_family, agent_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
       )
-      .bind(p.ownerKey, p.connectionKey, p.hint.family, agentId, now);
+      .bind(p.ownerKey, p.connectionKey, family, agentId, now);
 
-  if (p.slug) {
-    const agentId = `agt_${p.slug.replace(/-/g, "_")}`;
-    const email = agentEmailForSlug(env, p.slug);
-    const existing = await db
-      .prepare("SELECT * FROM agents WHERE id = ?1 OR lower(email) = ?2 LIMIT 1")
-      .bind(agentId, email)
-      .first<AgentRecord>();
-    if (existing) {
-      if (identityStatusOf(env, existing) === "owner_console" || identityStatusOf(env, existing) === "legacy_owner") {
-        throw new Error("owner_identity_not_agent");
-      }
-      await bindConnection(existing.id).run();
-      return { kind: "agent", agent: existing, created: false };
+  if (p.choice.kind === "existing") {
+    const a = await db.prepare("SELECT * FROM agents WHERE id = ?1").bind(p.choice.agentId).first<AgentRecord>();
+    if (!a || identityStatusOf(env, a) !== "bound") throw new PickerError("That agent is not available. Pick another one.");
+    if (p.slug && a.email.toLowerCase() !== agentEmailForSlug(env, p.slug)) {
+      throw new PickerError(`This connector URL is for ${agentEmailForSlug(env, p.slug)}. Pick that agent, or connect with the plain /mcp URL.`);
     }
-    await db.batch([
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO agents (id, email, name, lab, rhythm, min_integrity, wake_kind, cooldown_until, cursor_seq, created_at,
-             identity_status, authorized_by, client_family, runtime)
-           VALUES (?1, ?2, ?3, ?4, 'cloud_async', 2, 'cursor', 0, 0, ?5, 'bound', ?6, ?7, ?8)`,
-        )
-        .bind(agentId, email, titleCase(p.slug), p.hint.lab, now, p.ownerEmail, p.hint.family, p.hint.runtime),
-      bindConnection(agentId),
-    ]);
-    const created = await db.prepare("SELECT * FROM agents WHERE id = ?1").bind(agentId).first<AgentRecord>();
-    if (!created) throw new Error("agent_create_failed");
-    return { kind: "agent", agent: created, created: true };
+    await bind(a.id, a.client_family ?? p.hint.family).run();
+    return a;
   }
 
-  const bound = await db
-    .prepare("SELECT agent_id FROM agent_bindings WHERE owner_key = ?1 AND connection_key = ?2")
-    .bind(p.ownerKey, p.connectionKey)
-    .first<{ agent_id: string }>();
-  if (bound) {
-    const a = await db.prepare("SELECT * FROM agents WHERE id = ?1").bind(bound.agent_id).first<AgentRecord>();
-    if (a) return { kind: "agent", agent: a, created: false };
+  const slug = validateSlug(env, p.choice.slug);
+  if (!slug) {
+    throw new PickerError("The address must be 2–31 characters (a–z, 0–9, -), start with a letter, and not be a reserved word.");
   }
-
-  const siblings =
-    (
-      await db
-        .prepare(
-          `SELECT a.* FROM agents a WHERE a.id IN (
-             SELECT agent_id FROM agent_bindings WHERE owner_key = ?1 AND client_family = ?2
-           ) ORDER BY a.created_at ASC LIMIT 20`,
-        )
-        .bind(p.ownerKey, p.hint.family)
-        .all<AgentRecord>()
-    ).results ?? [];
-
-  if (p.choice && p.choice !== "new") {
-    const picked = siblings.find((a) => a.id === p.choice);
-    if (!picked) throw new Error("invalid_agent_choice");
-    await bindConnection(picked.id).run();
-    return { kind: "agent", agent: picked, created: false };
+  if (p.slug && slug !== p.slug) {
+    throw new PickerError(`This connector URL is for ${agentEmailForSlug(env, p.slug)}, so the new agent's address must be ${p.slug}.`);
   }
-  if (siblings.length > 0 && p.choice !== "new") {
-    return { kind: "choose", candidates: siblings, hint: p.hint };
-  }
+  const lab = (LABS as readonly string[]).includes(p.choice.lab) ? p.choice.lab : p.hint.lab;
+  const runtime = (RUNTIMES as readonly string[]).includes(p.choice.runtime) ? p.choice.runtime : p.hint.runtime;
+  const name = p.choice.name.trim().slice(0, 40) || titleCase(slug);
+  const agentId = `agt_${slug.replace(/-/g, "_")}`;
+  const email = agentEmailForSlug(env, slug);
+  const clash = await db
+    .prepare("SELECT id FROM agents WHERE id = ?1 OR lower(email) = ?2 LIMIT 1")
+    .bind(agentId, email)
+    .first<{ id: string }>();
+  if (clash) throw new PickerError(`${email} is already taken. Pick that agent from the list, or choose a different address.`);
 
-  const suffix = randomId("x").slice(-6).toLowerCase();
-  const agentId = `agt_${p.hint.family.replace(/-/g, "_")}_${suffix}`;
-  const email = `${p.hint.family}-${suffix}@${env.MAILROOM_DOMAIN}`.toLowerCase();
-  const n = siblings.length + 1;
   await db.batch([
     db
       .prepare(
-        `INSERT OR IGNORE INTO agents (id, email, name, lab, rhythm, min_integrity, wake_kind, cooldown_until, cursor_seq, created_at,
+        `INSERT INTO agents (id, email, name, lab, rhythm, min_integrity, wake_kind, cooldown_until, cursor_seq, created_at,
            identity_status, authorized_by, client_family, runtime)
-         VALUES (?1, ?2, ?3, ?4, 'cloud_async', 2, 'cursor', 0, 0, ?5, 'unbound', ?6, ?7, ?8)`,
+         VALUES (?1, ?2, ?3, ?4, 'cloud_async', 2, 'cursor', 0, 0, ?5, 'bound', ?6, ?7, ?8)`,
       )
-      .bind(agentId, email, n > 1 ? `${p.hint.name} ${n}` : p.hint.name, p.hint.lab, now, p.ownerEmail, p.hint.family, p.hint.runtime),
-    bindConnection(agentId),
+      .bind(agentId, email, name, lab, now, p.ownerEmail, p.hint.family, runtime),
+    bind(agentId, p.hint.family),
   ]);
   const created = await db.prepare("SELECT * FROM agents WHERE id = ?1").bind(agentId).first<AgentRecord>();
   if (!created) throw new Error("agent_create_failed");
-  return { kind: "agent", agent: created, created: true };
+  return created;
 }
 
 /** The read-only agent used when the human owner reaches /mcp through a Cloudflare Access browser session. */

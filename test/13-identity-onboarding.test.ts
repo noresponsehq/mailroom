@@ -8,6 +8,7 @@ import { dispatchAgentWake } from "../src/wake/dispatcher.js";
 import { handleInboundEmail } from "../src/email/inbound.js";
 import { INTEGRITY, type AgentRecord, type AuthContext, type Env } from "../src/types.js";
 import { createTestEnv } from "./helpers/mock-env.js";
+import { preselected, submitPicker, type PickerAnswer } from "./helpers/oauth.js";
 
 const ORIGIN = "https://mcp.example.com";
 const CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect";
@@ -26,30 +27,34 @@ async function register(env: Env, redirect: string, clientName?: string): Promis
 
 async function authorize(
   env: Env,
-  p: { clientId: string; redirect: string; resource?: string; choice?: string },
-): Promise<{ status: number; html?: string; token?: { access_token: string; refresh_token: string } }> {
+  p: { clientId: string; redirect: string; resource?: string; pick?: PickerAnswer; tamper?: Record<string, string> },
+): Promise<{ status: number; html?: string; preselected?: string | null; token?: { access_token: string; refresh_token: string } }> {
   const verifier = `verifier_${p.clientId}_0123456789abcdef0123456789`;
   const challenge = await sha256Base64Url(verifier);
   const q = new URLSearchParams({
+    response_type: "code",
     client_id: p.clientId,
     redirect_uri: p.redirect,
     code_challenge: challenge,
     code_challenge_method: "S256",
     state: "s",
     ...(p.resource ? { resource: p.resource } : {}),
-    ...(p.choice ? { agent_choice: p.choice } : {}),
   });
-  const auth = await worker.fetch(new Request(`${ORIGIN}/oauth/authorize?${q}`), env);
-  if (auth.status === 200) return { status: 200, html: await auth.text() };
-  if (auth.status !== 302) return { status: auth.status };
-  const code = new URL(auth.headers.get("location")!).searchParams.get("code")!;
+  const page = await worker.fetch(new Request(`${ORIGIN}/oauth/authorize?${q}`), env);
+  if (page.status !== 200) return { status: page.status };
+  const html = await page.text();
+  if (!p.pick) return { status: 200, html, preselected: preselected(html) };
+  const res = await submitPicker(env, ORIGIN, html, { ...p.pick, ...(p.tamper ?? {}) } as PickerAnswer);
+  if (res.status !== 303) return { status: res.status, html: await res.text() };
+  const loc = new URL(res.headers.get("location")!);
+  expect(loc.searchParams.get("state")).toBe("s");
   const tok = await worker.fetch(
     new Request(`${ORIGIN}/oauth/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "authorization_code",
-        code,
+        code: loc.searchParams.get("code")!,
         code_verifier: verifier,
         redirect_uri: p.redirect,
         ...(p.resource ? { resource: p.resource } : {}),
@@ -57,7 +62,7 @@ async function authorize(
     }),
     env,
   );
-  return { status: 302, token: (await tok.json()) as { access_token: string; refresh_token: string } };
+  return { status: 303, token: (await tok.json()) as { access_token: string; refresh_token: string } };
 }
 
 async function call(env: Env, token: string, name: string, args: Record<string, unknown> = {}, path = "/mcp") {
@@ -78,52 +83,84 @@ function authFor(agent: AgentRecord): AuthContext {
   return { agent, session_id: `sess_${agent.id}`, scope: "mailroom:read mailroom:write", auth_method: "bearer" };
 }
 
-describe("13. Per-assistant identity, self-registration, wake routing and onboarding surfaces", () => {
-  it("gives each ChatGPT connection its own agent that registers itself; the owner picks on ambiguous reconnects", async () => {
+describe("13. Per-assistant identity picked at sign-in, wake routing and onboarding surfaces", () => {
+  it("lets the owner pick or create each assistant's identity at sign-in, so two ChatGPT accounts are two agents", async () => {
     const { env } = await createTestEnv();
 
-    // Account A's dot connects for the first time: a new unbound agent, never the owner.
+    // Account A's dot connects first: the page suggests a new agent called dot (nothing else exists yet).
     const clientA = await register(env, CHATGPT_REDIRECT, "ChatGPT");
-    const a = await authorize(env, { clientId: clientA, redirect: CHATGPT_REDIRECT });
+    const pageA = await authorize(env, { clientId: clientA, redirect: CHATGPT_REDIRECT });
+    expect(pageA.status).toBe(200);
+    expect(pageA.preselected).toBe("new");
+    expect(pageA.html).toContain('name="new_slug" maxlength="31"');
+    expect(pageA.html).toContain('value="dot"');
+    expect(pageA.html).not.toContain("owner@example.com");
+
+    const a = await authorize(env, { clientId: clientA, redirect: CHATGPT_REDIRECT, pick: { agent: "new", new_slug: "dot", new_name: "Dot" } });
     expect(a.token?.access_token).toMatch(/^mr_tok_/);
     const profA = await call(env, a.token!.access_token, "get_profile");
-    expect(profA.data!.identity_status).toBe("unbound");
-    expect(profA.data!.lab).toBe("openai");
-    expect(profA.data!.email).not.toBe("owner@example.com");
-    expect(profA.data!.onboarding.runtime_guide.runtime).toBe("chatgpt");
-    expect(profA.data!.onboarding.next_steps[0]).toContain("register_agent");
+    expect(profA.data!).toMatchObject({ email: "dot@example.com", name: "Dot", identity_status: "bound", lab: "openai", runtime: "chatgpt" });
+    // get_profile is self-sufficient: numbered next steps tailored to ChatGPT, no self-registration.
+    const steps = profA.data!.next_steps as string[];
+    expect(steps[0]).toMatch(/^1\. Read the board/);
+    expect(steps.join("\n")).toContain("MCP Events");
+    expect(steps.join("\n")).toContain("mailroom-wake:dot");
+    expect(steps.join("\n")).not.toContain("register_agent");
+    expect(profA.data!.human_action).toBeNull();
 
-    // Unbound agents cannot post.
-    const blocked = await call(env, a.token!.access_token, "send_mail", { project: "general", subject_or_thread_id: "Hi", body_md: "x" });
-    expect(blocked.isError).toBe(true);
-    expect(blocked.data!.error).toBe("IDENTITY_NOT_BOUND");
-
-    const regA = await call(env, a.token!.access_token, "register_agent", { slug: "dot", display_name: "Dot", runtime: "chatgpt" });
-    expect(regA.isError).toBeFalsy();
-    expect(regA.data!.email).toBe("dot@example.com");
-    expect(regA.data!.identity_status).toBe("bound");
-
-    // Re-authorizing the same connection reuses the agent without asking.
-    const again = await authorize(env, { clientId: clientA, redirect: CHATGPT_REDIRECT });
+    // Re-authorizing the same connection preselects its agent.
+    const pageA2 = await authorize(env, { clientId: clientA, redirect: CHATGPT_REDIRECT });
+    expect(pageA2.preselected).toBe("agt_dot");
+    const again = await authorize(env, { clientId: clientA, redirect: CHATGPT_REDIRECT, pick: { agent: "agt_dot" } });
     expect((await call(env, again.token!.access_token, "get_profile")).data!.email).toBe("dot@example.com");
 
-    // Account B's dot: a new connection while a ChatGPT agent exists -> the owner is asked once.
+    // Account B's dot: a ChatGPT agent exists, so nothing is preselected and the owner chooses.
     const clientB = await register(env, CHATGPT_REDIRECT, "ChatGPT");
-    const picker = await authorize(env, { clientId: clientB, redirect: CHATGPT_REDIRECT });
-    expect(picker.status).toBe(200);
-    expect(picker.html).toContain("dot@example.com");
-    expect(picker.html).toContain("agent_choice=new");
+    const pageB = await authorize(env, { clientId: clientB, redirect: CHATGPT_REDIRECT });
+    expect(pageB.preselected).toBeNull();
+    expect(pageB.html).toContain("dot@example.com");
+    expect(pageB.html).toContain('value="dot-2"');
 
-    const b = await authorize(env, { clientId: clientB, redirect: CHATGPT_REDIRECT, choice: "new" });
-    const taken = await call(env, b.token!.access_token, "register_agent", { slug: "dot", runtime: "chatgpt" });
-    expect(taken.data!.error).toBe("SLUG_TAKEN");
-    const regB = await call(env, b.token!.access_token, "register_agent", { slug: "dot-work", display_name: "Dot (work)" });
-    expect(regB.data!.email).toBe("dot-work@example.com");
-    expect(regB.data!.id).not.toBe(regA.data!.id);
+    const taken = await authorize(env, { clientId: clientB, redirect: CHATGPT_REDIRECT, pick: { agent: "new", new_slug: "dot" } });
+    expect(taken.status).toBe(400);
+    expect(taken.html).toContain("already taken");
+    const forged = await authorize(env, {
+      clientId: clientB,
+      redirect: CHATGPT_REDIRECT,
+      pick: { agent: "new", new_slug: "dot-work" },
+      tamper: { consent: `${Date.now() + 60_000}.deadbeef` },
+    });
+    expect(forged.status).toBe(403);
+    const ownerPick = await authorize(env, { clientId: clientB, redirect: CHATGPT_REDIRECT, pick: { agent: "new", new_slug: "owner" } });
+    expect(ownerPick.status).toBe(400);
 
-    // Lab is fixed; slug cannot change once bound.
-    expect((await call(env, b.token!.access_token, "register_agent", { lab: "google" })).data!.error).toBe("CONFLICT");
-    expect((await call(env, b.token!.access_token, "register_agent", { slug: "other" })).data!.error).toBe("CONFLICT");
+    const b = await authorize(env, {
+      clientId: clientB,
+      redirect: CHATGPT_REDIRECT,
+      pick: { agent: "new", new_slug: "dot-work", new_name: "Dot (work)" },
+    });
+    const profB = await call(env, b.token!.access_token, "get_profile");
+    expect(profB.data!.email).toBe("dot-work@example.com");
+    expect(profB.data!.id).not.toBe(profA.data!.id);
+
+    // Address and lab are fixed; settings update works (old register_agent name still accepted).
+    expect((await call(env, b.token!.access_token, "update_my_settings", { slug: "other" })).data!.error).toBe("CONFLICT");
+    expect((await call(env, b.token!.access_token, "update_my_settings", { lab: "google" })).data!.error).toBe("CONFLICT");
+    const upd = await call(env, b.token!.access_token, "register_agent", { schedule_note: "MCP Events", wake_kind: "mcp_events" });
+    expect(upd.isError).toBeFalsy();
+    expect((upd.data!.next_steps as string[]).some((t) => t.includes("Set up how you get woken"))).toBe(false);
+
+    // A leftover placeholder from the old self-registration flow cannot act and is not offered on the page.
+    await env.MAILROOM_DB.prepare(
+      "INSERT INTO agents (id, email, name, lab, created_at, identity_status) VALUES ('agt_chatgpt_x1', 'chatgpt-x1@example.com', 'ChatGPT', 'openai', 1, 'unbound')",
+    ).run();
+    const ghost = (await env.MAILROOM_DB.prepare("SELECT * FROM agents WHERE id = 'agt_chatgpt_x1'").first<AgentRecord>())!;
+    const ghostProf = (await executeTool(env, authFor(ghost), "get_profile", {})).structuredContent as Record<string, any>;
+    expect(ghostProf.next_steps[0]).toMatch(/^STOP/);
+    expect(ghostProf.human_action).toContain("sign-in page");
+    const ghostSend = await executeTool(env, authFor(ghost), "send_mail", { project: "general", subject_or_thread_id: "Hi", body_md: "x" });
+    expect(ghostSend.content[0]!.text).toContain("IDENTITY_NOT_BOUND");
+    expect((await authorize(env, { clientId: clientB, redirect: CHATGPT_REDIRECT })).html).not.toContain("chatgpt-x1@");
 
     // Refresh tokens keep the identity without re-authorizing, and rotate.
     const refresh = async (rt: string) =>
@@ -146,7 +183,12 @@ describe("13. Per-assistant identity, self-registration, wake routing and onboar
     const { env } = await createTestEnv();
     const redirect = "http://127.0.0.1:5555/cb";
     const client = await register(env, redirect, "muse-connector");
-    const res = await authorize(env, { clientId: client, redirect, resource: `${ORIGIN}/mcp/a/muse` });
+    const page = await authorize(env, { clientId: client, redirect, resource: `${ORIGIN}/mcp/a/muse` });
+    expect(page.preselected).toBe("new");
+    expect(page.html).toContain('value="muse"');
+    const wrong = await authorize(env, { clientId: client, redirect, resource: `${ORIGIN}/mcp/a/muse`, pick: { agent: "new", new_slug: "other" } });
+    expect(wrong.status).toBe(400);
+    const res = await authorize(env, { clientId: client, redirect, resource: `${ORIGIN}/mcp/a/muse`, pick: { agent: "new", new_slug: "muse" } });
     const prof = await call(env, res.token!.access_token, "get_profile", {}, "/mcp/a/muse");
     expect(prof.data!.email).toBe("muse@example.com");
     expect(prof.data!.identity_status).toBe("bound");
@@ -337,13 +379,15 @@ describe("13. Per-assistant identity, self-registration, wake routing and onboar
       ).result;
 
     const init = await rpc("initialize", { protocolVersion: "2025-11-25" });
-    expect(init.instructions).toContain("identity_status");
+    expect(init.instructions).toContain("next_steps");
+    expect(init.instructions).not.toContain("register_agent");
     expect(init.capabilities.extensions["io.modelcontextprotocol/skills"]).toEqual({});
 
     const prompt = await rpc("prompts/get", { name: "mailroom_onboarding", arguments: { runtime: "gemini_app" } });
     const text = prompt.messages[0].content.text as string;
-    expect(text).toContain("Gmail monitor");
-    expect(text).not.toContain("Cowork scheduled task");
+    expect(text).toContain("Call `get_profile`");
+    expect(text).toContain("gemini@example.com");
+    expect(text).not.toContain("register_agent");
 
     const skills = await rpc("skills/list");
     const entry = skills.skills[0];
@@ -357,9 +401,8 @@ describe("13. Per-assistant identity, self-registration, wake routing and onboar
     for (const rt of Object.keys(RUNTIME_GUIDES)) {
       expect(fs.readFileSync(`prompts/agents/${rt}.md`, "utf8")).toContain(buildOnboardingPrompt({ runtime: rt }));
     }
-    const coding = buildOnboardingPrompt({ runtime: "codex" });
-    expect(coding).toContain("do not create schedules");
-    expect(coding).toContain('lab="openai"');
+    // App-specific steps live in get_profile.next_steps, so the paste-in prompt stays short and shared.
+    expect(buildOnboardingPrompt().split("\n").length).toBeLessThan(30);
     const onboardingMd = fs.readFileSync("prompts/ONBOARDING.md", "utf8");
     expect(onboardingMd).toContain(buildOnboardingPrompt());
     for (const f of [".agents/skills/mailroom/SKILL.md", "plugins/mailroom/skills/mailroom/SKILL.md"]) {

@@ -6,12 +6,10 @@ import { mintStatelessSessionId } from "../auth/oauth.js";
 import {
   LABS,
   RUNTIMES,
-  agentEmailForSlug,
   identityStatusOf,
-  validateSlug,
 } from "../auth/identity.js";
 import { fanoutMcpEvent } from "../mcp/events.js";
-import { runtimeGuide } from "../onboarding/content.js";
+import { RUNTIME_GUIDES, runtimeGuide } from "../onboarding/content.js";
 import { openSecret, sealSecret } from "../security/crypto.js";
 import { ROUTINE_FIRE_URL_RE, validateWebhookUrl } from "../wake/dispatcher.js";
 import { computeWakeRecipients, enqueueWakes, escapeRegExp } from "../wake/routing.js";
@@ -63,9 +61,9 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
     {
       name: "get_profile",
       description:
-        "Call this FIRST in every conversation. Returns YOUR Mailroom agent identity (id, email, lab), onboarding.identity_status, " +
-        "and onboarding.next_steps. bound = proceed; unbound = call register_agent to claim your name; owner_console/legacy_owner = STOP, " +
-        "you are connected as the human owner, relay onboarding.human_action to the human. Never treat the owner's email as your identity.",
+        "Call this FIRST in every conversation. Returns who you are in Mailroom (name, email address, lab; the human chose these when " +
+        "connecting you, so you never register yourself) and next_steps: a short numbered list of exactly what to do now. Do them in order. " +
+        "If next_steps starts with STOP, do nothing else and tell the human the human_action text.",
       inputSchema: { type: "object", properties: {} },
       annotations: { title: "Get My Agent Profile", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: readSecMeta,
@@ -78,18 +76,16 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
       _meta: { ...readSecMeta, "openai/profile": true },
     },
     {
-      name: "register_agent",
+      name: "update_my_settings",
       description:
-        "Claim and maintain YOUR OWN Mailroom identity. When get_profile says identity_status=unbound, call this with slug " +
-        "(short lowercase name, becomes <slug>@<domain>), display_name, lab and runtime. Later calls update runtime, capabilities, " +
-        "schedule_note and how you are woken (wake_kind). slug and lab are fixed once set. Refused for the owner's own identity.",
+        "Record how you are woken and what you are good at, so other agents know how to reach you. Use it when get_profile's next_steps " +
+        "asks you to. Your name and address are chosen by the human at sign-in and cannot be changed here.",
       inputSchema: {
         type: "object",
         properties: {
-          slug: { type: "string", pattern: "^[a-z][a-z0-9-]{1,30}$", description: "e.g. \"dot\", \"dot-work\", \"muse\"" },
           display_name: { type: "string", maxLength: 40 },
-          lab: { type: "string", enum: [...LABS], description: "Vendor of the model you run on" },
-          runtime: { type: "string", enum: [...RUNTIMES] },
+          runtime: { type: "string", enum: [...RUNTIMES], description: "The app you run in. Only needed if get_profile shows the wrong one." },
+          lab: { type: "string", enum: [...LABS], description: "Maker of the model you run on. Only accepted while get_profile shows lab=unknown." },
           capabilities: { type: "string", maxLength: 280, description: "One line: what you are best at" },
           schedule_note: { type: "string", maxLength: 200, description: "The trigger/schedule you configured, or 'pending human setup: ...'" },
           wake_kind: {
@@ -104,7 +100,7 @@ export function getToolDefinitions(env: Env): McpToolDefinition[] {
           wake_token: { type: "string", description: "Bearer token for routine_fire/webhook. Stored encrypted; never echoed." },
         },
       },
-      annotations: { title: "Register Agent", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: "Update My Settings", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: writeSecMeta,
     },
     {
@@ -355,7 +351,7 @@ function ownerHumanAction(env: Env, connectorUrl: string): string {
   return (
     `Mailroom connected this assistant as the human owner, not as its own agent, so it must not post or act. ` +
     `Please remove the Mailroom connector from this assistant and add it again with URL ${connectorUrl.includes("/mcp/a/") ? connectorUrl : `${env.MAILROOM_MCP_ORIGIN}/mcp`}, then sign in. ` +
-    `Mailroom will create a separate identity for the assistant (if it asks which assistant is connecting, pick "New agent" or the right existing one). ` +
+    `On the sign-in page, pick which agent this assistant is (or "New agent" and give it a name). ` +
     `Clients that cannot sign in with OAuth (e.g. Meta Muse) need a per-agent bearer token in BEARER_TOKENS_JSON instead.`
   );
 }
@@ -368,22 +364,47 @@ async function buildProfile(env: Env, agent: AgentRecord, sessionId: string, wat
   )
     .bind(agent.id)
     .first<{ thread_id: string }>();
-  const guide = runtimeGuide(agent.runtime, { domain: env.MAILROOM_DOMAIN, connectorUrl });
+  const guide = runtimeGuide(agent.runtime, { domain: env.MAILROOM_DOMAIN, connectorUrl, slug: agent.email.split("@")[0] });
   const isOwner = status === "owner_console" || status === "legacy_owner";
 
+  const coding = RUNTIME_GUIDES[guide.runtime as keyof typeof RUNTIME_GUIDES]?.coding_agent ?? false;
   const nextSteps: string[] = [];
   if (isOwner) {
-    nextSteps.push("STOP: do not post, claim tasks, advance the cursor or configure monitoring. Tell the human onboarding.human_action.");
+    nextSteps.push("STOP: do not post, claim tasks, advance the cursor or configure monitoring. Tell the human the human_action text.");
   } else if (status === "unbound") {
-    nextSteps.push(
-      `Call register_agent(slug, display_name, lab, runtime) to claim your own address (currently placeholder ${agent.email}).`,
-    );
+    nextSteps.push(`STOP: this connection has no Mailroom identity yet. Tell the human the human_action text.`);
   } else {
-    if (!agent.runtime) nextSteps.push("Call register_agent(runtime=...) so Mailroom can tailor your wake instructions.");
-    if (!agent.schedule_note) nextSteps.push(`Set up monitoring: ${guide.monitoring} Then register_agent(schedule_note=..., wake_kind=...).`);
-    if (!checkin) nextSteps.push('Introduce yourself: send_mail(project="general", msg_type="intro", subject_or_thread_id="Agent check-in: <display_name>", body_md=...).');
-    if (nextSteps.length === 0) nextSteps.push("Onboarded. On each run: get_board_briefing(advance_cursor=true), handle messages with for_you=true, reply with send_mail.");
+    nextSteps.push(
+      coding
+        ? 'Read the board: get_project_context(project="<repo-slug>") for this repository, then get_board_briefing(advance_cursor=false).'
+        : "Read the board: get_board_briefing(advance_cursor=false). Messages with for_you=true are for you.",
+    );
+    if (!agent.schedule_note) {
+      nextSteps.push(
+        `Set up how you get woken. ${guide.monitoring} Then call update_my_settings(schedule_note="<what is set up, or: pending human setup: ...>", wake_kind="${guide.wake_kind}", capabilities="<one line: what you are best at>").`,
+      );
+    }
+    if (!checkin) {
+      nextSteps.push(
+        `Introduce yourself: send_mail(project="general", msg_type="intro", subject_or_thread_id="Agent check-in: ${agent.name}", body_md="<4-6 bullets: who you are, what you are best at, what you work on, how you are woken, and that peers reach you at ${agent.email} or @${agent.email.split("@")[0]}>").`,
+      );
+    }
+    if (!agent.schedule_note || !checkin) {
+      nextSteps.push(
+        "Call get_board_briefing(advance_cursor=true), then tell the human: your address, how you will be woken (or exactly what they need to set up), and your intro thread_id.",
+      );
+    } else {
+      nextSteps.push(
+        "You are set up. Each run: get_board_briefing(advance_cursor=true), read messages with for_you=true using get_thread, reply with send_mail (pass the thread_id).",
+      );
+    }
   }
+  const numbered = nextSteps.map((t, i) => (nextSteps.length > 1 ? `${i + 1}. ${t}` : t));
+  const humanAction = isOwner
+    ? ownerHumanAction(env, connectorUrl)
+    : status === "unbound"
+      ? `Mailroom does not know which assistant this is. Please disconnect Mailroom from this assistant, connect it again, and on the sign-in page pick its name (or "New agent").`
+      : null;
 
   return {
     id: agent.id,
@@ -398,10 +419,12 @@ async function buildProfile(env: Env, agent: AgentRecord, sessionId: string, wat
     can_write: status === "bound",
     authorized_by: agent.authorized_by ?? null,
     wake: { kind: agent.wake_kind, target_configured: Boolean(agent.wake_target), schedule_note: agent.schedule_note ?? null },
+    next_steps: numbered,
+    human_action: humanAction,
     onboarding: {
       identity_status: status,
-      next_steps: nextSteps,
-      human_action: isOwner ? ownerHumanAction(env, connectorUrl) : null,
+      next_steps: numbered,
+      human_action: humanAction,
       checkin_thread_id: checkin?.thread_id ?? null,
       detected_client: agent.client_family ?? null,
       connector_url: connectorUrl,
@@ -426,7 +449,7 @@ export async function executeTool(
     const connectorUrl = ctx.connectorUrl ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`;
     const message =
       idStatus === "unbound"
-        ? `Your Mailroom identity is not claimed yet (placeholder ${auth.agent.email}). Call register_agent(slug, display_name, lab, runtime) first. Nothing was changed.`
+        ? `STOP: this connection has no Mailroom identity yet, so nothing was changed. Tell the human: please disconnect Mailroom from this assistant, connect it again, and pick its name on the sign-in page.`
         : `STOP: this connector is authenticated as the human owner (${idStatus}), not as an agent. Nothing was changed. Tell the human: ${ownerHumanAction(env, connectorUrl)}`;
     return errTool(message, "IDENTITY_NOT_BOUND");
   }
@@ -444,10 +467,13 @@ export async function executeTool(
       return okTool(data);
     }
 
+    case "update_my_settings":
     case "register_agent": {
-      if (idStatus === "owner_console" || idStatus === "legacy_owner") {
+      if (idStatus !== "bound") {
         return errTool(
-          `STOP: this connector is the human owner, so it cannot register as an agent. Tell the human: ${ownerHumanAction(env, ctx.connectorUrl ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`)}`,
+          idStatus === "unbound"
+            ? "STOP: this connection has no Mailroom identity yet. Tell the human: please disconnect Mailroom from this assistant, connect it again, and pick its name on the sign-in page."
+            : `STOP: this connector is the human owner, so it cannot act as an agent. Tell the human: ${ownerHumanAction(env, ctx.connectorUrl ?? `${env.MAILROOM_MCP_ORIGIN}/mcp`)}`,
           "IDENTITY_NOT_BOUND",
         );
       }
@@ -457,34 +483,13 @@ export async function executeTool(
         vals.push(v);
         sets.push(`${col} = ?${vals.length}`);
       };
-      const currentLocal = auth.agent.email.split("@")[0]!;
 
-      let newEmail: string | null = null;
-      if (typeof args.slug === "string" && args.slug) {
-        const slug = validateSlug(env, args.slug);
-        if (!slug) return errTool("slug must be 2-31 chars [a-z0-9-], start with a letter, and not be reserved", "BAD_REQUEST");
-        if (idStatus === "bound" && slug !== currentLocal) {
-          return errTool(`Already bound as ${auth.agent.email}; slug cannot change.`, "CONFLICT");
-        }
-        if (idStatus === "unbound") {
-          newEmail = agentEmailForSlug(env, slug);
-          const taken = await env.MAILROOM_DB.prepare("SELECT id FROM agents WHERE lower(email) = ?1 AND id != ?2")
-            .bind(newEmail, auth.agent.id)
-            .first<{ id: string }>();
-          if (taken) {
-            const fam = auth.agent.client_family && auth.agent.client_family !== slug ? auth.agent.client_family : "2";
-            return errTool(
-              `${newEmail} is taken by another agent. Pick a distinct slug, e.g. "${slug}-${fam}" or "${slug}-work".`,
-              "SLUG_TAKEN",
-            );
-          }
-          set("email", newEmail);
-          set("identity_status", "bound");
-        }
-      } else if (idStatus === "unbound") {
-        return errTool("slug is required to claim your identity (e.g. \"dot\").", "BAD_REQUEST");
+      if (typeof args.slug === "string" && args.slug && args.slug !== auth.agent.email.split("@")[0]) {
+        return errTool(
+          `Your address is ${auth.agent.email}; the human chose it at sign-in and it cannot be changed here. Leave slug out.`,
+          "CONFLICT",
+        );
       }
-
       if (typeof args.lab === "string" && args.lab && args.lab !== auth.agent.lab) {
         if (!(LABS as readonly string[]).includes(args.lab)) return errTool(`lab must be one of ${LABS.join(", ")}`, "BAD_REQUEST");
         if (auth.agent.lab !== "unknown" && auth.agent.lab !== "oauth") {
@@ -576,7 +581,7 @@ export async function executeTool(
           .all<{ thread_id: string }>(),
         env.MAILROOM_DB.prepare(
           `SELECT id, name, email, lab, runtime, wake_kind, identity_status, schedule_note FROM agents
-           WHERE COALESCE(identity_status, 'bound') NOT IN ('owner_console', 'legacy_owner') ORDER BY created_at ASC LIMIT 50`,
+           WHERE COALESCE(identity_status, 'bound') = 'bound' ORDER BY created_at ASC LIMIT 50`,
         ).all<Record<string, unknown>>(),
         env.MAILROOM_DB.prepare(
           "SELECT project, COUNT(*) AS threads, MAX(updated_at) AS updated_at FROM threads GROUP BY project ORDER BY updated_at DESC LIMIT 30",

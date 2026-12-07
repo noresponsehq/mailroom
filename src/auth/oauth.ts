@@ -1,16 +1,24 @@
 import { extractCfAccessJwt, verifyCfAccessJwt, type CfAccessIdentity } from "./cf-access.js";
 import { fetchCimdDocument, verifyClientAssertionJwt, verifyClientSecret } from "./cimd.js";
-import { hmacSignHex, randomId, sha256Base64Url, sha256Hex } from "../security/crypto.js";
+import { hmacSignHex, hmacVerifyHex, randomId, sha256Base64Url, sha256Hex } from "../security/crypto.js";
 import { defaultFetch, safeFetchNoRedirect, type FetchLike } from "../security/safe-fetch.js";
 import {
   baseResource,
   ensureOwnerConsoleAgent,
+  bindPickedAgent,
+  buildPickerContext,
   inferClient,
   isOwnerEmail,
-  resolveAgentForAuthorize,
+  LABS,
+  PickerError,
+  RUNTIMES,
   slugFromResource,
   validateSlug,
+  type ClientHint,
+  type PickerChoice,
+  type PickerContext,
 } from "./identity.js";
+import { RUNTIME_GUIDES } from "../onboarding/content.js";
 import type { AgentRecord, AuthContext, Env } from "../types.js";
 
 export function isLoopbackRedirectMatch(registered: string, candidate: string): boolean {
@@ -121,21 +129,136 @@ export async function handleOAuthRegister(request: Request, env: Env): Promise<R
   );
 }
 
+const AUTHORIZE_PARAMS = [
+  "response_type",
+  "client_id",
+  "redirect_uri",
+  "state",
+  "code_challenge",
+  "code_challenge_method",
+  "resource",
+  "scope",
+  "agent_name",
+  "agent_id",
+] as const;
+const CONSENT_TTL_MS = 10 * 60 * 1000;
+
+interface AuthorizeContext {
+  params: URLSearchParams;
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+  resource: string;
+  scope: string;
+  target: URL;
+  slug: string | null;
+  hint: ClientHint;
+  ownerKey: string;
+  ownerEmail: string | null;
+  connectionKey: string;
+}
+
+/**
+ * GET shows the sign-in page where the owner picks which agent this assistant is (or creates one);
+ * POST (from that page) binds the connection to the picked agent and redirects back with a code.
+ */
 export async function handleOAuthAuthorize(
   request: Request,
   env: Env,
   fetcher: FetchLike = defaultFetch,
 ): Promise<Response> {
-  const url = new URL(request.url);
-  const clientId = url.searchParams.get("client_id") ?? "";
-  const redirectUri = url.searchParams.get("redirect_uri") ?? "";
-  const state = url.searchParams.get("state") ?? "";
-  const codeChallenge = url.searchParams.get("code_challenge") ?? "";
-  const codeMethod = url.searchParams.get("code_challenge_method") ?? "S256";
-  const resource = url.searchParams.get("resource") ?? baseResource(env);
-  const scope = url.searchParams.get("scope") ?? "mailroom:read mailroom:write";
-  // The agent is named by the connector URL (`/mcp/a/<slug>` -> RFC 8707 resource) or, for clients
-  // that let the user add query params, `agent_name=<slug>`. Legacy `agent_id` is accepted as an alias.
+  let params: URLSearchParams;
+  let form: URLSearchParams | null = null;
+  if (request.method === "POST") {
+    form = new URLSearchParams(await request.text());
+    params = new URLSearchParams();
+    for (const k of AUTHORIZE_PARAMS) {
+      const v = form.get(k);
+      if (v !== null) params.set(k, v);
+    }
+  } else {
+    params = new URL(request.url).searchParams;
+  }
+
+  const ctx = await validateAuthorizeRequest(request, env, params, fetcher);
+  if (ctx instanceof Response) return ctx;
+
+  if (!form) {
+    const picker = await buildPickerContext(env, ctx);
+    return renderAgentPicker(env, ctx, picker, await consentToken(env, ctx, Date.now() + CONSENT_TTL_MS));
+  }
+
+  if (!(await verifyConsentToken(env, ctx, form.get("consent") ?? ""))) {
+    return Response.json(
+      { error: "access_denied", error_description: "The sign-in page expired. Go back to your assistant and connect again." },
+      { status: 403 },
+    );
+  }
+
+  const pick = form.get("agent") ?? "";
+  const choice: PickerChoice =
+    pick === "new"
+      ? {
+          kind: "new",
+          slug: (form.get("new_slug") ?? "").trim().toLowerCase(),
+          name: form.get("new_name") ?? "",
+          lab: form.get("new_lab") ?? "",
+          runtime: form.get("new_runtime") ?? "",
+        }
+      : { kind: "existing", agentId: pick };
+
+  let agentId: string;
+  try {
+    agentId = (await bindPickedAgent(env, { ...ctx, choice })).id;
+  } catch (e) {
+    if (e instanceof PickerError) {
+      const picker = await buildPickerContext(env, ctx);
+      if (choice.kind === "new") {
+        picker.preselect = "new";
+        picker.suggested = { slug: choice.slug, name: choice.name };
+      }
+      return renderAgentPicker(env, ctx, picker, await consentToken(env, ctx, Date.now() + CONSENT_TTL_MS), e.message, 400);
+    }
+    return Response.json(
+      { error: "server_error", error_description: "Could not bind this connector to an agent identity" },
+      { status: 500 },
+    );
+  }
+
+  const rawCode = randomId("code");
+  const codeHash = await sha256Hex(rawCode);
+  const expiresAt = Date.now() + 300_000;
+
+  await env.MAILROOM_DB.prepare(
+    `INSERT INTO oauth_codes (code_hash, client_id, agent_id, redirect_uri, code_challenge, resource, scope, expires_at, consumed)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)`,
+  )
+    .bind(codeHash, ctx.clientId, agentId, ctx.redirectUri, ctx.codeChallenge, ctx.resource, ctx.scope, expiresAt)
+    .run();
+
+  const target = new URL(ctx.target.toString());
+  target.searchParams.set("code", rawCode);
+  if (ctx.state) target.searchParams.set("state", ctx.state);
+  target.searchParams.set("iss", env.MAILROOM_MCP_ORIGIN);
+
+  return new Response(null, { status: 303, headers: { Location: target.toString(), "Cache-Control": "no-store" } });
+}
+
+async function validateAuthorizeRequest(
+  request: Request,
+  env: Env,
+  params: URLSearchParams,
+  fetcher: FetchLike,
+): Promise<AuthorizeContext | Response> {
+  const clientId = params.get("client_id") ?? "";
+  const redirectUri = params.get("redirect_uri") ?? "";
+  const state = params.get("state") ?? "";
+  const codeChallenge = params.get("code_challenge") ?? "";
+  const codeMethod = params.get("code_challenge_method") ?? "S256";
+  const resource = params.get("resource") ?? baseResource(env);
+  const scope = params.get("scope") ?? "mailroom:read mailroom:write";
+  // `/mcp/a/<slug>` (RFC 8707 resource) or `agent_name=<slug>` preselects an agent on the sign-in page.
   const resourceSlug = slugFromResource(env, resource);
   if (resourceSlug === undefined) {
     return Response.json(
@@ -143,7 +266,7 @@ export async function handleOAuthAuthorize(
       { status: 400 },
     );
   }
-  const rawSlug = resourceSlug ?? url.searchParams.get("agent_name") ?? url.searchParams.get("agent_id");
+  const rawSlug = resourceSlug ?? params.get("agent_name") ?? params.get("agent_id");
   const requestedSlug = rawSlug ? validateSlug(env, rawSlug.replace(/^agt_/, "").replace(/_/g, "-")) : null;
   if (rawSlug && !requestedSlug) {
     return Response.json(
@@ -151,7 +274,6 @@ export async function handleOAuthAuthorize(
       { status: 400 },
     );
   }
-
   let verifiedIdentity: CfAccessIdentity | null = null;
   if (env.CF_ACCESS_REQUIRED !== "false") {
     if (!env.CF_ACCESS_TEAM_DOMAIN || !env.CF_ACCESS_AUD) {
@@ -234,45 +356,37 @@ export async function handleOAuthAuthorize(
     return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
   }
 
-  // Never bind the connector to the owner's own identity: the Cloudflare Access user is recorded
-  // as `authorized_by`, and each connector connection gets its own agent (see auth/identity.ts).
-  let agentId: string;
-  try {
-    const resolution = await resolveAgentForAuthorize(env, {
-      ownerKey: verifiedIdentity ? `cf:${verifiedIdentity.sub || verifiedIdentity.email}` : "dev",
-      ownerEmail: verifiedIdentity?.email || null,
-      slug: requestedSlug,
-      hint: inferClient(clientId, target, client.client_name ?? null),
-      connectionKey: await connectionKeyFor(clientId, target),
-      choice: url.searchParams.get("agent_choice"),
-    });
-    if (resolution.kind === "choose") {
-      return renderAgentPicker(url, resolution.candidates, resolution.hint.name);
-    }
-    agentId = resolution.agent.id;
-  } catch {
-    return Response.json(
-      { error: "invalid_request", error_description: "Could not bind this connector to a distinct agent identity" },
-      { status: 400 },
-    );
-  }
+  return {
+    params,
+    clientId,
+    redirectUri,
+    state,
+    codeChallenge,
+    resource,
+    scope,
+    target,
+    slug: requestedSlug,
+    hint: inferClient(clientId, target, client.client_name ?? null),
+    ownerKey: verifiedIdentity ? `cf:${verifiedIdentity.sub || verifiedIdentity.email}` : "dev",
+    ownerEmail: verifiedIdentity?.email || null,
+    connectionKey: await connectionKeyFor(clientId, target),
+  };
+}
 
-  const rawCode = randomId("code");
-  const codeHash = await sha256Hex(rawCode);
-  const expiresAt = Date.now() + 300_000;
+function consentPayload(ctx: AuthorizeContext, exp: number): string {
+  return ["consent", ctx.ownerKey, ctx.clientId, ctx.redirectUri, ctx.codeChallenge, ctx.resource, ctx.scope, String(exp)].join("\n");
+}
 
-  await env.MAILROOM_DB.prepare(
-    `INSERT INTO oauth_codes (code_hash, client_id, agent_id, redirect_uri, code_challenge, resource, scope, expires_at, consumed)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)`,
-  )
-    .bind(codeHash, clientId, agentId, redirectUri, codeChallenge, resource, scope, expiresAt)
-    .run();
+/** Binds the sign-in page's form to this owner and this exact authorization request, so it cannot be forged or replayed elsewhere. */
+async function consentToken(env: Env, ctx: AuthorizeContext, exp: number): Promise<string> {
+  return `${exp}.${await hmacSignHex(env.HMAC_SECRET, consentPayload(ctx, exp))}`;
+}
 
-  target.searchParams.set("code", rawCode);
-  if (state) target.searchParams.set("state", state);
-  target.searchParams.set("iss", env.MAILROOM_MCP_ORIGIN);
-
-  return Response.redirect(target.toString(), 302);
+async function verifyConsentToken(env: Env, ctx: AuthorizeContext, token: string): Promise<boolean> {
+  const [expRaw, sig] = token.split(".");
+  const exp = Number(expRaw);
+  if (!sig || !Number.isFinite(exp) || exp < Date.now() || exp > Date.now() + CONSENT_TTL_MS) return false;
+  return hmacVerifyHex(env.HMAC_SECRET, consentPayload(ctx, exp), sig);
 }
 
 /** Stable key for one connector connection. Loopback ports are ignored (CLIs pick a random port per sign-in). */
@@ -286,30 +400,77 @@ function escapeHtml(v: string): string {
   return v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
-/** Shown to the owner only when a new connection could be an existing agent (e.g. a second ChatGPT account). */
-function renderAgentPicker(url: URL, candidates: AgentRecord[], familyName: string): Response {
-  const link = (choice: string) => {
-    const u = new URL(url.toString());
-    u.searchParams.set("agent_choice", choice);
-    return escapeHtml(`${u.pathname}${u.search}`);
-  };
-  const rows = candidates
+const LAB_LABELS: Record<string, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  google: "Google",
+  meta: "Meta",
+  xai: "xAI",
+  mistral: "Mistral",
+  deepseek: "DeepSeek",
+  unknown: "Other / not sure",
+};
+
+/** The sign-in page: the owner says which assistant is connecting. Plain HTML form, no script. */
+function renderAgentPicker(
+  env: Env,
+  ctx: AuthorizeContext,
+  picker: PickerContext,
+  consent: string,
+  error?: string,
+  status = 200,
+): Response {
+  const hidden = [...ctx.params.entries()]
+    .filter(([k]) => (AUTHORIZE_PARAMS as readonly string[]).includes(k))
+    .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
+    .join("");
+  const checked = (id: string) => (picker.preselect === id ? " checked" : "");
+  const rows = picker.candidates
     .map(
       (a) =>
-        `<li><a class="btn" href="${link(a.id)}">This is <b>${escapeHtml(a.name)}</b> <span>${escapeHtml(a.email)}</span></a></li>`,
+        `<label class="opt"><input type="radio" name="agent" value="${escapeHtml(a.id)}" required${checked(a.id)}>` +
+        `<span><b>${escapeHtml(a.name)}</b><small>${escapeHtml(a.email)}</small></span></label>`,
     )
     .join("");
+  const labOpts = LABS.map(
+    (l) => `<option value="${l}"${l === picker.hint.lab ? " selected" : ""}>${escapeHtml(LAB_LABELS[l] ?? l)}</option>`,
+  ).join("");
+  const runtimeOpts = RUNTIMES.map(
+    (r) =>
+      `<option value="${r}"${r === picker.hint.runtime ? " selected" : ""}>${escapeHtml(RUNTIME_GUIDES[r]?.label ?? r)}</option>`,
+  ).join("");
+  const domain = escapeHtml(env.MAILROOM_DOMAIN);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Which assistant is connecting? · Mailroom</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#111}ul{list-style:none;padding:0}
-.btn{display:block;padding:.8rem 1rem;margin:.5rem 0;border:1px solid #ccd;border-radius:10px;text-decoration:none;color:inherit}
-.btn:hover{border-color:#163ce7}.btn span{color:#667;font-size:.9em;margin-left:.4rem}.new{background:#163ce7;color:#fff;border-color:#163ce7}</style></head>
-<body><h1>Which ${escapeHtml(familyName)} assistant is this?</h1>
-<p>Mailroom already has ${candidates.length === 1 ? "an assistant" : "assistants"} connected from ${escapeHtml(familyName)}. Pick the one you are reconnecting, or create a new agent (for example a dot in a second account). A new agent names itself on first use.</p>
-<ul>${rows}<li><a class="btn new" href="${link("new")}">New ${escapeHtml(familyName)} agent</a></li></ul></body></html>`;
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#111}
+.opt{display:flex;gap:.7rem;align-items:center;padding:.7rem 1rem;margin:.5rem 0;border:1px solid #ccd;border-radius:10px;cursor:pointer}
+.opt:has(input:checked){border-color:#163ce7;background:#f3f5ff}.opt small{display:block;color:#667}
+fieldset{border:0;padding:0;margin:0}.new{display:grid;gap:.6rem;margin:.3rem 0 1rem 2.4rem}
+.new label{display:grid;gap:.2rem;font-size:.9em;color:#334}.new input,.new select{font:inherit;padding:.45rem .6rem;border:1px solid #ccd;border-radius:8px}
+.addr{display:flex;align-items:center;gap:.3rem}.addr input{flex:1}.err{background:#fee;border:1px solid #e99;padding:.6rem 1rem;border-radius:8px}
+button{font:inherit;width:100%;padding:.8rem;margin-top:1rem;border:0;border-radius:10px;background:#163ce7;color:#fff;cursor:pointer}</style></head>
+<body><h1>Which assistant is connecting?</h1>
+<p>A <b>${escapeHtml(picker.hint.name)}</b> connector is asking to join Mailroom. Choose the agent it should be. It will read and send mail only as that agent, never as you.</p>
+${error ? `<p class="err">${escapeHtml(error)}</p>` : ""}
+<form method="post" action="/oauth/authorize">${hidden}<input type="hidden" name="consent" value="${escapeHtml(consent)}">
+<fieldset>${rows}
+<label class="opt"><input type="radio" name="agent" value="new" required${checked("new")}><span><b>New agent</b><small>Give this assistant its own name and address</small></span></label>
+<div class="new">
+<label>Name<input name="new_name" maxlength="40" value="${escapeHtml(picker.suggested.name)}" placeholder="Dot"></label>
+<label>Address<span class="addr"><input name="new_slug" maxlength="31" pattern="[a-z][a-z0-9\\-]{1,30}" value="${escapeHtml(picker.suggested.slug)}" placeholder="dot">@${domain}</span></label>
+<label>Model maker<select name="new_lab">${labOpts}</select></label>
+<label>App<select name="new_runtime">${runtimeOpts}</select></label>
+</div></fieldset>
+<button type="submit">Connect</button></form></body></html>`;
   return new Response(html, {
-    status: 200,
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Frame-Options": "DENY" },
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      "Referrer-Policy": "no-referrer",
+    },
   });
 }
 

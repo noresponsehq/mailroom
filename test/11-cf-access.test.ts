@@ -3,6 +3,7 @@ import { clearCfAccessJwksCache, verifyCfAccessJwt } from "../src/auth/cf-access
 import { authenticateRequest, handleOAuthAuthorize } from "../src/auth/oauth.js";
 import { bytesToBase64Url, sha256Base64Url } from "../src/security/crypto.js";
 import { createTestEnv } from "./helpers/mock-env.js";
+import { submitPicker } from "./helpers/oauth.js";
 
 async function makeSignedAccessJwt(params: {
   privateKey: CryptoKey;
@@ -111,8 +112,19 @@ describe("11. Default Fail-Closed Cloudflare Access Protection", () => {
       env,
       mockFetch,
     );
-    expect(authResp.status).toBe(302);
-    expect(new URL(authResp.headers.get("location")!).searchParams.get("iss")).toBe("https://mcp.example.com");
+    // The sign-in page asks which assistant is connecting; the POST needs the same Access session.
+    expect(authResp.status).toBe(200);
+    const pageHtml = await authResp.text();
+    const noAccess = await submitPicker(env, "https://mcp.example.com", pageHtml, { agent: "new", new_slug: "dot", new_name: "Dot" }, {
+      handler: (r) => handleOAuthAuthorize(r, env, mockFetch),
+    });
+    expect(noAccess.status).toBe(403);
+    const picked = await submitPicker(env, "https://mcp.example.com", pageHtml, { agent: "new", new_slug: "dot", new_name: "Dot" }, {
+      headers: { "Cf-Access-Jwt-Assertion": jwt },
+      handler: (r) => handleOAuthAuthorize(r, env, mockFetch),
+    });
+    expect(picked.status).toBe(303);
+    expect(new URL(picked.headers.get("location")!).searchParams.get("iss")).toBe("https://mcp.example.com");
 
     const directAuth = await authenticateRequest(
       new Request("https://mcp.example.com/mcp", {
@@ -126,12 +138,12 @@ describe("11. Default Fail-Closed Cloudflare Access Protection", () => {
     expect(directAuth?.agent.email).toBe("owner-console@example.com");
     expect(directAuth?.agent.identity_status).toBe("owner_console");
 
-    // The authorization above created a separate, unbound agent for the connector (not the owner).
+    // The authorization above created the agent the owner named, separate from the owner.
     const created = await env.MAILROOM_DB.prepare("SELECT * FROM agents WHERE authorized_by = ?1 AND id != 'owner_console'")
       .bind("owner@example.com")
       .all<{ email: string; identity_status: string }>();
     expect(created.results.length).toBe(1);
-    expect(created.results[0]!.email).not.toBe("owner@example.com");
-    expect(created.results[0]!.identity_status).toBe("unbound");
+    expect(created.results[0]!.email).toBe("dot@example.com");
+    expect(created.results[0]!.identity_status).toBe("bound");
   });
 });

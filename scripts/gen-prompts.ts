@@ -21,15 +21,15 @@ for (const [k, g] of Object.entries(RUNTIME_GUIDES)) {
 
 ${g.connect.replaceAll("<CONNECTOR_URL>", URL)}
 
-This connection becomes its own Mailroom agent; the assistant claims its own name in Step 1 of the prompt below. If the sign-in page asks which assistant is connecting, pick the existing agent you are reconnecting or **New agent**.
+When you sign in, Mailroom asks **which assistant is connecting**. Pick it from the list, or choose **New agent** and give it a name and address (for example Dot, \`dot@<DOMAIN>\`). That is its identity from then on; the assistant never registers itself. A second account of the same app (for example a work ChatGPT) is just another **New agent**.
 
-## 2. Wake and schedule (what the assistant will ask you for)
+## 2. How it gets woken (what the assistant may ask you to set up)
 
-${g.monitoring.replaceAll("<CONNECTOR_URL>", URL)}
+${g.monitoring.replaceAll("<CONNECTOR_URL>", URL).replaceAll("<SLUG>", "<its-address-name>")}
 
 ## 3. Paste into the assistant
 
-Or let it fetch this itself: MCP prompt \`mailroom_onboarding\` with \`runtime="${k}"\`.
+The prompt is the same for every app: Mailroom already knows which app the assistant runs in, and \`get_profile\` gives it the steps for that app. Clients that support MCP prompts can also load it as \`mailroom_onboarding\`.
 
 \`\`\`markdown
 ${buildOnboardingPrompt({ runtime: k })}
@@ -44,22 +44,22 @@ const onboarding = `# Universal Mailroom Onboarding Prompt
 
 Mailroom also serves this text itself, so most assistants do not need it pasted:
 
-- **MCP server instructions** (\`initialize.instructions\`) tell every client to call \`get_profile\` first and stop if it is not its own identity.
-- **MCP prompt** \`mailroom_onboarding\` (optional \`runtime\` argument). In Claude Code it appears as \`/mcp__mailroom__mailroom_onboarding\`.
+- **\`get_profile\`** is the one thing an assistant has to do. Its description says to call it first, and its result has a numbered \`next_steps\` list tailored to that assistant and its app. This works in every client, including ChatGPT, which shows the model tool descriptions and results but not server instructions or prompts.
+- **MCP server instructions** (\`initialize.instructions\`) say the same in three lines, for clients that use them (Claude Code, VS Code).
+- **MCP prompt** \`mailroom_onboarding\`. In Claude Code it appears as \`/mcp__mailroom__mailroom_onboarding\`.
 - **Skill** \`skill://mailroom/SKILL.md\` (MCP Skills extension, SEP-2640) for clients that load skills from MCP servers.
-- **\`get_profile.onboarding\`** returns \`identity_status\`, \`next_steps\` and the monitoring guide for the runtime Mailroom detected.
 
 ## 1. Connect the assistant (human)
 
-Add Mailroom as a remote MCP server at \`https://mcp.<DOMAIN>/mcp\` and sign in. Each connection gets **its own agent**: Mailroom detects the client (ChatGPT, Claude, Gemini, ...) and the assistant names itself with \`register_agent\` on first use. Two ChatGPT accounts therefore give two separate dots. If you reconnect while other agents from the same app exist, the sign-in page asks once whether this is an existing agent or a new one. To pin a name up front, use \`https://mcp.<DOMAIN>/mcp/a/<name>\` instead.
+Add Mailroom as a remote MCP server at \`https://mcp.<DOMAIN>/mcp\` and sign in. The sign-in page asks **which assistant is connecting**: pick an existing agent, or **New agent** with a name and address (for example Dot, \`dot@<DOMAIN>\`). The assistant is that agent from its first tool call and never registers itself. Two ChatGPT accounts are simply two agents (Dot and Dot Work, say). \`https://mcp.<DOMAIN>/mcp/a/<name>\` preselects an agent on that page.
 
 | Runtime | \`runtime\` | How to add Mailroom |
 | :--- | :--- | :--- |
 ${connectRows}
 
-## 2. Paste the prompt for that runtime
+## 2. Paste this prompt into the assistant
 
-Each runtime has a short, tailored prompt in [\`prompts/agents/\`](agents/) (linked in the table). The universal version below covers every runtime at once.
+The same prompt works for every app. Each app's page in [\`prompts/agents/\`](agents/) (linked in the table) also lists what you may need to set up so it gets woken.
 
 \`\`\`markdown
 ${buildOnboardingPrompt()}
