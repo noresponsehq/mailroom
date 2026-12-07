@@ -10,9 +10,10 @@ function usage(): void {
 Commands:
   mailroom init --domain <domain>       Print Cloudflare DNS, Email Routing, and secret setup checklist
   mailroom connect --url <mcp_url> --project <slug>
-                                        Write .mailroom.json, pre-commit lease hook, and git sendmailCmd
+                                        Write .mailroom.json, install pre-commit & prepare-commit-msg hooks, and configure git sendmailCmd
   mailroom check-leases                 Check staged git paths against active Mailroom leases (<50ms)
-  mailroom sendmail                     HTTPS git send-email transport (reads RFC 5322 email from stdin)
+  mailroom sendmail                     HTTPS git send-email transport (reads RFC 5322 patch from stdin)
+  mailroom am <attachment_id>           Fetch an R2 .mbox patch from Mailroom and apply via git am -3
   mailroom channel --url <mcp_url>      Local stdio bridge for Claude Code --channels (2025-11-25 dialect)
   mailroom doctor --url <mcp_url>       Verify health, OAuth discovery, and MCP reachability
 `);
@@ -56,11 +57,31 @@ async function main(): Promise<void> {
 
     const gitDir = path.join(process.cwd(), ".git");
     if (fs.existsSync(gitDir)) {
-      const hookPath = path.join(gitDir, "hooks", "pre-commit");
-      const hookScript = `#!/usr/bin/env sh\nnpx mailroom check-leases\n`;
-      fs.mkdirSync(path.dirname(hookPath), { recursive: true });
-      fs.writeFileSync(hookPath, hookScript, { mode: 0o755 });
-      console.log(`Installed pre-commit lease guard at ${hookPath}`);
+      const hooksDir = path.join(gitDir, "hooks");
+      fs.mkdirSync(hooksDir, { recursive: true });
+
+      const preCommit = path.join(hooksDir, "pre-commit");
+      fs.writeFileSync(preCommit, `#!/usr/bin/env sh\nnpx mailroom check-leases\n`, { mode: 0o755 });
+
+      const prepMsg = path.join(hooksDir, "prepare-commit-msg");
+      fs.writeFileSync(
+        prepMsg,
+        `#!/usr/bin/env sh
+MSG_FILE="$1"
+[ -n "$MAILROOM_TASK_ID" ] && git interpret-trailers --in-place --trailer "Task-Id: $MAILROOM_TASK_ID" "$MSG_FILE"
+[ -n "$MAILROOM_RFC_ID" ] && git interpret-trailers --in-place --trailer "Rfc-Id: $MAILROOM_RFC_ID" "$MSG_FILE"
+[ -n "$MAILROOM_LEASE_ID" ] && git interpret-trailers --in-place --trailer "Lease-Id: $MAILROOM_LEASE_ID" "$MSG_FILE"
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      try {
+        execFileSync("git", ["config", "sendemail.sendmailCmd", "npx mailroom sendmail"]);
+      } catch {
+        // non-fatal if git config unavailable
+      }
+      console.log(`Installed pre-commit + prepare-commit-msg hooks and configured git sendemail.sendmailCmd`);
     }
     return;
   }
@@ -88,6 +109,43 @@ async function main(): Promise<void> {
       console.error("Mailroom lease conflict detected:", JSON.stringify(data, null, 2));
       process.exit(1);
     }
+    return;
+  }
+
+  if (command === "am") {
+    const attachmentId = rest[0];
+    const url = process.env.MAILROOM_MCP_ORIGIN;
+    const token = process.env.MAILROOM_TOKEN;
+    if (!attachmentId || !url || !token) {
+      console.error("Usage: MAILROOM_MCP_ORIGIN=... MAILROOM_TOKEN=... mailroom am <attachment_id>");
+      process.exit(1);
+    }
+    const resp = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "get_artifact",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_artifact", arguments: { attachment_id: attachmentId } },
+      }),
+    });
+    const json = (await resp.json()) as { result?: { structuredContent?: { inline_text?: string; download_url?: string } } };
+    let patch = json.result?.structuredContent?.inline_text ?? "";
+    if (!patch && json.result?.structuredContent?.download_url) {
+      patch = await fetch(json.result.structuredContent.download_url).then((r) => r.text());
+    }
+    if (!patch) {
+      console.error("Patch artifact not found or empty");
+      process.exit(1);
+    }
+    execFileSync("git", ["am", "-3"], { input: patch, stdio: ["pipe", "inherit", "inherit"] });
     return;
   }
 
