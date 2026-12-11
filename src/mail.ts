@@ -276,7 +276,7 @@ function fromHeader(raw: string): { address: string; name: string } {
   const value = header(raw, "from");
   const address = (value.match(/<([^>]+)>/)?.[1] ?? value).trim().toLowerCase();
   // A display name only; it is never rendered as HTML, but angle brackets and quotes have no place in it.
-  const name = value.replace(/<[^>]*>/g, "").replace(/[<>"]/g, "").trim();
+  const name = (value.split("<")[0] ?? "").replace(/[<>"]/g, "").trim();
   return { address, name: name === address ? "" : name };
 }
 
