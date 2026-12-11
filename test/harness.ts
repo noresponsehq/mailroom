@@ -148,7 +148,7 @@ export async function pkce(): Promise<{ verifier: string; challenge: string }> {
 }
 
 export const hiddenFields = (html: string): URLSearchParams =>
-  new URLSearchParams([...html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((m) => [m[1]!, m[2]!.replace(/&amp;/g, "&").replace(/&quot;/g, '"')]));
+  new URLSearchParams([...html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((m) => [m[1]!, m[2]!.replace(/&quot;/g, '"').replace(/&amp;/g, "&")]));
 
 /** Signs an assistant in the way a person would: open the sign-in page, pick or create, exchange the code. */
 export async function connect(

@@ -204,7 +204,7 @@ async function showSignin(env: Env, req: AuthorizeRequest, draft?: { name: strin
 }
 
 const slugify = (name: string): string =>
-  name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 30) || "assistant";
+  name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).join("-").replace(/^[^a-z]*/, "").slice(0, 30).replace(/-$/, "") || "assistant";
 
 /** Creates the agent typed into the sign-in page, or explains why it can't. */
 async function createAgent(env: Env, draft: { name: string; slug: string; app: App }): Promise<Agent | string> {

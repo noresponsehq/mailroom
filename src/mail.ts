@@ -56,6 +56,9 @@ function senderId(s: Sender): string {
   }
 }
 
+/** Escapes every regular-expression metacharacter, so a domain matches only itself. */
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const EMAIL = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 
 export interface Recipients {
@@ -72,7 +75,7 @@ export function resolveRecipients(env: Env, agents: Agent[], to: string[], body:
   const match = (ref: string) => agents.find((a) => a.slug === key(ref) || a.name.toLowerCase() === key(ref));
   const mentions = [
     ...body.matchAll(/(?:^|[^\w.])@([a-z][a-z0-9-]{1,29})\b/gi),
-    ...body.matchAll(new RegExp(`\\b([a-z][a-z0-9-]{1,29})@${domain.replace(/\./g, "\\.")}`, "gi")),
+    ...body.matchAll(new RegExp(`\\b([a-z][a-z0-9-]{1,29})@${escapeRegExp(domain)}`, "gi")),
   ].map((m) => m[1] ?? "");
   const owner = [OWNER, env.OWNER_NAME.toLowerCase(), env.OWNER_EMAIL.toLowerCase()];
   const isOwner = (r: string) => owner.includes(key(r)) || owner.includes(r.trim().toLowerCase());
@@ -216,7 +219,7 @@ export function isFromOwner(env: Env, rawHeaders: string): boolean {
   return (
     /^mx\.cloudflare\.net\b/i.test(auth) &&
     /\bdmarc=pass\b/i.test(auth) &&
-    new RegExp(`\\bdkim=pass\\b[^;]*header\\.d=${ownerDomain.replace(/\./g, "\\.")}\\b`, "i").test(auth)
+    new RegExp(`\\bdkim=pass\\b[^;]*header\\.d=${escapeRegExp(ownerDomain)}\\b`, "i").test(auth)
   );
 }
 
@@ -272,7 +275,8 @@ export interface InboundEmail {
 function fromHeader(raw: string): { address: string; name: string } {
   const value = header(raw, "from");
   const address = (value.match(/<([^>]+)>/)?.[1] ?? value).trim().toLowerCase();
-  const name = value.replace(/<[^>]*>/, "").replace(/"/g, "").trim();
+  // A display name only; it is never rendered as HTML, but angle brackets and quotes have no place in it.
+  const name = value.replace(/<[^>]*>/g, "").replace(/[<>"]/g, "").trim();
   return { address, name: name === address ? "" : name };
 }
 
@@ -283,7 +287,7 @@ function fromHeader(raw: string): { address: string; name: string } {
  */
 export async function receiveEmail(env: Env, ctx: Pick<ExecutionContext, "waitUntil">, email: InboundEmail): Promise<Posted | string> {
   const domain = env.DOMAIN.toLowerCase();
-  const local = email.to.toLowerCase().match(new RegExp(`^([a-z0-9-]+)(?:\\+(thr_[a-z0-9]+))?@${domain.replace(/\./g, "\\.")}$`));
+  const local = email.to.toLowerCase().match(new RegExp(`^([a-z0-9-]+)(?:\\+(thr_[a-z0-9]+))?@${escapeRegExp(domain)}$`));
   if (!local) return `Mailroom has no mailbox ${email.to}.`;
   const [, box = "", threadId] = local;
 
