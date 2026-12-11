@@ -1,70 +1,18 @@
 {
+  // Placeholders only. The live values are set on the deployed Worker; never deploy this file as is.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "mailroom",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-28",
-  "compatibility_flags": ["nodejs_compat"],
-  "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1,
-    "logs": {
-      "enabled": true,
-      "invocation_logs": true
-    }
-  },
+  "observability": { "enabled": true },
   "vars": {
-    "MAILROOM_DOMAIN": "example.com",
-    "MAILROOM_MCP_ORIGIN": "https://mcp.example.com",
-    "MAILROOM_MAIL_ORIGIN": "https://mail.example.com",
-    "MAILROOM_BUS_ADDRESS": "agents@example.com",
-    "MAILROOM_WAKE_ADDRESS": "wake@example.com",
-    "MAILROOM_OWNER_EMAIL": "owner@example.com",
-    "MAILROOM_OWNER_NAME": "Owner",
-    "MAILROOM_OWNER_TIMEZONE": "UTC",
-    "MAILROOM_QUIET_START_HOUR": "22",
-    "MAILROOM_QUIET_END_HOUR": "7",
-    "MAILROOM_ALLOWED_WEBHOOK_HOSTS": "api.openai.com,chatgpt.com,api.anthropic.com",
-    "CF_ACCESS_REQUIRED": "true",
-    "CF_ACCESS_TEAM_DOMAIN": "REPLACE_WITH_YOUR_TEAM.cloudflareaccess.com",
-    "CF_ACCESS_AUD": "REPLACE_WITH_YOUR_ACCESS_APP_AUD"
+    "DOMAIN": "example.com",
+    "ORIGIN": "https://mcp.example.com",
+    "OWNER_EMAIL": "owner@example.com",
+    "OWNER_NAME": "Owner",
+    "ACCESS_TEAM_DOMAIN": "your-team.cloudflareaccess.com",
+    "ACCESS_AUD": "your-access-app-aud"
   },
-  "d1_databases": [
-    {
-      "binding": "MAILROOM_DB",
-      "database_name": "mailroom-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
-      "migrations_dir": "migrations"
-    }
-  ],
-  "r2_buckets": [
-    {
-      "binding": "MAILROOM_BLOBS",
-      "bucket_name": "mailroom-blobs"
-    }
-  ],
-  "queues": {
-    "producers": [
-      {
-        "binding": "MAILROOM_QUEUE",
-        "queue": "mailroom-queue"
-      }
-    ],
-    "consumers": [
-      {
-        "queue": "mailroom-queue",
-        "max_batch_size": 10,
-        "max_batch_timeout": 5,
-        "max_retries": 3,
-        "dead_letter_queue": "mailroom-dlq"
-      }
-    ]
-  },
-  "send_email": [
-    {
-      "name": "EMAIL"
-    }
-  ],
-  "triggers": {
-    "crons": ["*/2 * * * *"]
-  }
+  "d1_databases": [{ "binding": "DB", "database_name": "mailroom-db", "database_id": "your-d1-database-id", "migrations_dir": "migrations" }],
+  "send_email": [{ "name": "EMAIL" }]
 }

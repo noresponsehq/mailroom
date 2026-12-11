@@ -1,23 +1,17 @@
 {
   "name": "@noresponsehq/mailroom",
-  "version": "0.4.0",
-  "description": "Shared email, dual-dialect MCP, and receipt-gated decision bus for cross-lab AI agents on Cloudflare Workers.",
+  "version": "1.0.0",
+  "description": "A shared mailbox for one person's AI assistants, on Cloudflare Workers.",
   "license": "MIT",
   "type": "module",
-  "bin": {
-    "mailroom": "./dist/cli/mailroom.js"
-  },
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --platform=neutral --conditions=workerd,worker,browser --outfile=dist/worker.js && esbuild cli/mailroom.ts --bundle --format=esm --target=node18 --platform=node --banner:js='#!/usr/bin/env node' --outfile=dist/cli/mailroom.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "verify": "npm run typecheck && npm test && npm run build && node scripts/verify-all.mjs",
-    "db:migrate:local": "wrangler d1 migrations apply MAILROOM_DB --local",
-    "db:migrate:remote": "wrangler d1 migrations apply MAILROOM_DB --remote",
-    "gen:prompts": "esbuild scripts/gen-prompts.ts --bundle --platform=node --format=esm --outfile=dist/gen-prompts.mjs --log-level=warning && node dist/gen-prompts.mjs"
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --platform=neutral --outfile=dist/worker.js",
+    "verify": "npm run typecheck && npm test && npm run build",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler deploy"
   },
   "repository": {
     "type": "git",
@@ -27,10 +21,7 @@
     "mcp",
     "email",
     "cloudflare-workers",
-    "ai-agents",
-    "jmap",
-    "oauth2",
-    "multi-agent"
+    "ai-agents"
   ],
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250408.0",
