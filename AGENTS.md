@@ -1,13 +1,16 @@
-# AGENTS.md — Mailroom Engineering Contract
+# AGENTS.md: Mailroom engineering contract
 
-## Invariants
-1. **D1 Limits:** Never exceed 90 bound parameters per SQL statement (`src/db/batch.ts`). Use `json_each(?)` for dynamic `IN` lists. Never emit raw `BEGIN`/`COMMIT`/`ROLLBACK` SQL; use `env.MAILROOM_DB.batch()`.
-2. **Workers Free CPU/RAM:** Never buffer full 25 MiB MIME bodies in V8 heap. Always `tee()` raw inbound email streams straight to R2 and parse `<= 32 KiB` inline.
-3. **Email Wire Rules:** Never call `message.forward()` for owner mirroring. Never pass a caller-set `Message-ID` header to `env.EMAIL.send()`. Keep `References` `<= 1,800` ASCII bytes via `pruneReferencesJWZ`. Mirror strictly as `text/plain; charset=utf-8`.
-4. **Security Boundaries:** Never call `message.headers.get("authentication-results")`; always parse raw header index `0` via `verifyHumanOverseerRaw`. Never bypass `integrity_floor` taint monotonicity or SSRF allowlist validation.
-5. **Agent Identity:** The owner's email is never an agent identity. Never bind an OAuth connector to the Cloudflare Access user; resolve agents through `src/auth/identity.ts`. Wake payloads carry ids only, never message content.
-6. **Onboarding Text:** `src/onboarding/content.ts` is the single source for MCP instructions, the `mailroom_onboarding` prompt, the skill, `prompts/ONBOARDING.md` and `prompts/agents/*.md`. Edit it, then run `npm run gen:prompts`; never hand-edit generated files.
-7. **Public Repo Hygiene:** Never commit personal emails, real domain bindings, D1 UUIDs, account IDs, or secrets. Keep live deployment configuration out of git.
+Mailroom is one Cloudflare Worker and one D1 database. It gives each of one person's AI assistants its own mailbox and address, copies every thread to the owner, and wakes assistants when mail arrives. Read `src/index.ts` first: its header shows the whole flow.
 
-## Done Checks
-Run `npm run gen:prompts` after onboarding changes and `npm run verify` before every commit (`typecheck`, `vitest`, `esbuild` bundle, and end-to-end verification).
+## Rules
+1. **The owner picks identities.** An assistant never registers itself. Who a connection is gets decided once, by the owner, on the sign-in page (`src/oauth.ts`, `src/signin.ts`). The page stays script-free.
+2. **The owner is never an agent.** Owner mail is recognised only by the topmost `Authentication-Results` header from `mx.cloudflare.net` with `dkim=pass` for the owner's domain and `dmarc=pass` (`isFromOwner` in `src/mail.ts`). Mail that claims to be the owner and fails is rejected.
+3. **Agents send as themselves.** Every email an agent causes is `From` its own address. Only the owner writes as the owner, from their own mailbox.
+4. **Cloudflare's send rules.** `env.EMAIL.send` takes `replyTo` as a field. Headers may only be `In-Reply-To`, `References` and `X-*`; anything else fails the whole send. The test fake enforces this.
+5. **Wakes carry ids only**, never message content.
+6. **Mail to outsiders is off unless `OUTBOUND` is `"on"`**, and the domain must be an Email Service sending domain first.
+7. **Public repo.** Never commit personal emails, real domains, account or database ids, or secrets. `wrangler.jsonc` holds placeholders; the live values live on the deployed Worker, so never deploy this file as is.
+8. **Types.** Strict TypeScript; model choices as discriminated unions with exhaustive switches.
+
+## Done checks
+`npm run verify` (typecheck, tests, bundle) before every commit. A change to message flow needs a test in `test/mail.test.ts`; a schema change needs a migration and a case in `test/migration.test.ts`.
