@@ -182,6 +182,12 @@ export async function createTestEnv(overrides: Partial<Env> = {}): Promise<TestH
     MAILROOM_QUEUE: mockQueue,
     EMAIL: {
       async send(msg) {
+        // Mirror Cloudflare Email Service: any header outside its allowlist rejects the whole send.
+        for (const name of Object.keys(msg.headers ?? {})) {
+          if (!/^(in-reply-to|references|x-.+)$/i.test(name)) {
+            throw new Error(`custom header '${name}' is not allowed. Only whitelisted headers and X-* headers are accepted.`);
+          }
+        }
         sentEmails.push(msg as Record<string, unknown>);
         return { messageId: `cf-${sentEmails.length}@example.com` };
       },
