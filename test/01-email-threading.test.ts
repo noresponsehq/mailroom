@@ -60,7 +60,11 @@ describe("01. Email Threading & Bus Envelope Synthesis", () => {
     });
 
     expect(envl.from).toBe('"ChatGPT Dots via Mailroom" <agents@example.com>');
-    expect(envl.headers["Reply-To"]).toContain("agents+t_thr_123@example.com");
+    expect(envl.replyTo).toBe("agents+t_thr_123@example.com");
+    // Cloudflare Email Service rejects the whole send if any header is outside its allowlist.
+    for (const name of Object.keys(envl.headers)) {
+      expect(["In-Reply-To", "References"].includes(name) || name.startsWith("X-")).toBe(true);
+    }
     expect(envl.headers["Message-ID"]).toBeUndefined();
     expect(envl.text).toContain("[IMAGE-STRIPPED:beacon]");
     expect(envl.text).toContain("https://mail.example.com/dl/att_big?");

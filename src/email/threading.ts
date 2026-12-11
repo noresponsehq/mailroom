@@ -82,6 +82,8 @@ export interface MirrorEnvelope {
   to: string;
   subject: string;
   text: string;
+  replyTo: string;
+  /** Cloudflare Email Service accepts only In-Reply-To, References, a few list headers and X-* here. */
   headers: Record<string, string>;
 }
 
@@ -132,12 +134,8 @@ export async function buildMirrorEnvelope(params: {
   const safeSender = senderName.replace(/["\r\n]/g, "");
 
   const headers: Record<string, string> = {
-    "Reply-To": `"Mailroom ${thread.project}" <${replyAddress}>`,
     "In-Reply-To": inReplyTo,
     References: referencesHeader,
-    "List-Id": `"Mailroom ${thread.project}" <${thread.project}.${localPart}.${domain}>`,
-    "List-Post": `<mailto:${localPart}+${thread.project}@${domain}>`,
-    "Archived-At": `<${env.MAILROOM_MAIL_ORIGIN}/t/${thread.id}>`,
     "X-Mailroom-Agent": senderPrincipal,
     "X-Mailroom-Project": thread.project,
     "X-Mailroom-Integrity": String(integrity),
@@ -149,6 +147,7 @@ export async function buildMirrorEnvelope(params: {
     to: env.MAILROOM_OWNER_EMAIL,
     subject: `${subjectPrefix}${thread.canonical_subject}`,
     text: lines.join("\n"),
+    replyTo: replyAddress,
     headers,
   };
 }

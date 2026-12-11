@@ -182,6 +182,8 @@ export interface SendEmailBinding {
     to: string | string[];
     subject: string;
     text?: string;
+    replyTo?: string;
+    /** Only In-Reply-To, References, a few list headers and X-*; anything else rejects the whole send. */
     headers?: Record<string, string>;
     attachments?: Array<{
       filename: string;
