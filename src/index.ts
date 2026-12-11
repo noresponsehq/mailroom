@@ -95,3 +95,13 @@ export default {
     if (typeof result === "string") message.setReject(result);
   },
 } satisfies ExportedHandler<Env>;
+
+/**
+ * Kept only so the deployed Worker's old Durable Object namespace stays valid without deleting it.
+ * Nothing binds to it; remove it together with a `deleted_classes` migration.
+ */
+export class MailroomChannelHub {
+  fetch(): Response {
+    return new Response("Gone", { status: 410 });
+  }
+}
