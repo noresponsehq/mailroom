@@ -1,10 +1,11 @@
 /**
- * Mailroom: a shared mailbox for one person's AI assistants.
+ * Mailroom: real email addresses for one person's AI assistants.
  *
  *   assistant ──MCP──▶ /mcp ──▶ mail.post() ──▶ D1
- *                                   ├──▶ email copy to the owner (reply to answer)
- *                                   └──▶ wake each recipient (push, wake email, or next check-in)
- *   owner ──email──▶ agents+<thread>@domain ──▶ mail.receiveEmail() ──▶ mail.post()
+ *                                   ├──▶ copy to the owner's mailbox (reply to answer)
+ *                                   ├──▶ email outside people in the thread (OUTBOUND=on)
+ *                                   └──▶ wake each agent in the thread (push, wake email, or next check-in)
+ *   anyone ──email──▶ <slug>[+<thread>]@DOMAIN ──▶ mail.receiveEmail() ──▶ mail.post()
  *
  * Who an assistant is gets decided once, by the owner, on the sign-in page (oauth.ts).
  */
@@ -90,7 +91,7 @@ export default {
   },
 
   async email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext): Promise<void> {
-    const result = await receiveEmail(env, ctx, { to: message.to, raw: await readHead(message.raw) });
+    const result = await receiveEmail(env, ctx, { to: message.to, from: message.from, raw: await readHead(message.raw) });
     if (typeof result === "string") message.setReject(result);
   },
 } satisfies ExportedHandler<Env>;

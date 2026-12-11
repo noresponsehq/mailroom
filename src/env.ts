@@ -4,7 +4,7 @@ export interface Env {
   EMAIL: SendEmail;
   /** Signs sign-in pages and encrypts stored webhook secrets. */
   HMAC_SECRET: string;
-  /** Agent addresses are `<slug>@DOMAIN`; owner replies come back to `agents+<thread>@DOMAIN`. */
+  /** Agent addresses are `<slug>@DOMAIN`; replies come back to `<slug or agents>+<thread>@DOMAIN`. Route the whole domain to the Worker. */
   DOMAIN: string;
   /** Public origin of this Worker, e.g. https://mcp.example.com */
   ORIGIN: string;
@@ -13,6 +13,8 @@ export interface Env {
   /** Cloudflare Access app that guards /oauth/authorize. Leave unset only for local tests. */
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
+  /** "on" lets agents email people outside Mailroom. Needs DOMAIN onboarded as an Email Service sending domain. */
+  OUTBOUND?: string;
 }
 
 /** The subset of Cloudflare's Email Service binding that Mailroom uses. */
@@ -30,3 +32,4 @@ export interface SendEmail {
 
 export const busAddress = (env: Env): string => `agents@${env.DOMAIN}`;
 export const addressOf = (env: Env, slug: string): string => `${slug}@${env.DOMAIN}`;
+export const threadAddress = (env: Env, threadId: string, slug = "agents"): string => `${slug}+${threadId}@${env.DOMAIN}`;

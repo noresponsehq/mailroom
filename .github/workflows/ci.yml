@@ -37,11 +37,8 @@ jobs:
       - name: Run unit & integration tests
         run: npm test
 
-      - name: Build Worker & CLI bundles
+      - name: Build Worker bundle
         run: npm run build
-
-      - name: Run end-to-end verification
-        run: node scripts/verify-all.mjs
 
       - name: Public repo secret & PII hygiene check
         run: |

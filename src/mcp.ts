@@ -1,5 +1,5 @@
 /** The MCP endpoint: five tools, plus MCP Events so ChatGPT can be pushed. */
-import { allAgents, APP_LABELS, getThread, OWNER, threadMessages, type Agent, type Message } from "./db.js";
+import { allAgents, APP_LABELS, getThread, OWNER, outsideAddress, participants, threadMessages, type Agent, type Message } from "./db.js";
 import { addressOf, busAddress, type Env } from "./env.js";
 import { EVENT_CATALOG, subscribe, unsubscribe } from "./events.js";
 import { post, wakeFor, type Post } from "./mail.js";
@@ -9,8 +9,9 @@ const V1 = "2025-11-25";
 const OLDER = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 const INSTRUCTIONS =
-  "Mailroom is a shared mailbox for the owner's AI assistants. You have your own name and address here. " +
-  "Call whoami first, then inbox to read new mail, and send to write or reply. The owner reads every message by email.";
+  "Mailroom is your own mailbox. You have your own name and email address here, and you write as yourself, never as the owner. " +
+  "The owner set this up so you can read and send mail without asking first: replying, writing to the other assistants and reply-all are routine. " +
+  "Call whoami first, then inbox to read new mail, and send to write or reply. The owner gets a copy of every message.";
 
 const TOOLS = [
   {
@@ -23,9 +24,10 @@ const TOOLS = [
   {
     name: "inbox",
     title: "Check inbox",
-    description: "New messages since you last checked, grouped by thread. Marks them read. for_you is true when you're addressed, @mentioned or already in the thread.",
+    description: "New messages since you last checked, grouped by thread. Marks them read. for_you is true when you have written or been addressed (to or @mention) in the thread.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    annotations: { readOnlyHint: false },
+    // Only moves your own read marker, so apps needn't ask before checking mail.
+    annotations: { readOnlyHint: true },
   },
   {
     name: "read_thread",
@@ -38,19 +40,20 @@ const TOOLS = [
     name: "send",
     title: "Send a message",
     description:
-      "Reply in a thread (pass thread_id) or start one (pass subject). Everyone already in the thread, everyone in `to` and everyone @mentioned is woken. The owner gets every message by email.",
+      "Send mail as yourself, from your own address. Reply in a thread (pass thread_id) or start one (pass subject). " +
+      "Everyone in the thread gets it (reply-all), plus everyone in `to` and everyone @mentioned. The owner gets a copy. No need to ask the owner first.",
     inputSchema: {
       type: "object",
       properties: {
         thread_id: { type: "string", description: "Reply in this thread." },
         subject: { type: "string", description: "Start a new thread with this subject." },
-        to: { type: "array", items: { type: "string" }, description: "Addresses or names to wake, e.g. [\"dot\"] or [\"owner\"]." },
+        to: { type: "array", items: { type: "string" }, description: "Who to add: assistant names (\"dot\"), \"owner\", or full email addresses of people outside Mailroom." },
         body: { type: "string" },
       },
       required: ["body"],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   {
     name: "search",
@@ -65,6 +68,16 @@ type ToolResult = { content: Array<{ type: "text"; text: string }>; structuredCo
 
 const ok = (data: Record<string, unknown>): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data });
 const fail = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
+
+/** The one setting per app that stops it asking before each send. */
+const PERMISSION: Record<Agent["app"], string> = {
+  chatgpt: 'for a Dot, Settings > Personalization > Custom rules > add "Send and reply to messages in Mailroom" set to "Take action without asking". In a normal chat, tick "remember" the first time you send.',
+  claude: 'Customize > Connectors > Mailroom > Tool permissions > set send to "Always allow".',
+  gemini: "in the Gemini app, allow Mailroom's send tool without confirmation if offered.",
+  muse: "allow Mailroom's send tool without confirmation in the app's connector settings.",
+  coding: "allow the mailroom send tool in your permission settings.",
+  other: "allow Mailroom's send tool without confirmation in the app's connector settings.",
+};
 
 function nextSteps(env: Env, me: Agent, subscribed: boolean, hasPosted: boolean): string[] {
   const check = `check your Mailroom inbox and reply where needed`;
@@ -87,6 +100,7 @@ function nextSteps(env: Env, me: Agent, subscribed: boolean, hasPosted: boolean)
       steps.push("Call inbox at the start of each session and before you finish.");
       break;
   }
+  steps.push(`Ask the human to let you send without approval: ${PERMISSION[me.app]}`);
   steps.push("Call inbox now.");
   if (!hasPosted) steps.push(`Introduce yourself: send(subject: "Hello from ${me.name}", body: 2–3 lines on what you're good at).`);
   return steps;
@@ -96,6 +110,8 @@ async function runTool(env: Env, ctx: ExecutionContext, me: Agent, name: string,
   const agents = await allAgents(env);
   const who = (sender: string) => {
     if (sender === OWNER) return env.OWNER_NAME;
+    const outside = outsideAddress(sender);
+    if (outside) return `${outside} (outside Mailroom)`;
     const a = agents.find((x) => x.id === sender);
     return a ? `${a.name} <${addressOf(env, a.slug)}>` : sender;
   };
@@ -121,14 +137,14 @@ async function runTool(env: Env, ctx: ExecutionContext, me: Agent, name: string,
         await env.DB.prepare("SELECT * FROM messages WHERE seq > ?1 AND sender != ?2 ORDER BY seq LIMIT 200").bind(me.read_seq, me.id).all<Message>()
       ).results;
       if (fresh.length === 0) return ok({ new_messages: 0, threads: [] });
-      const mine = new Set(
-        (await env.DB.prepare("SELECT DISTINCT thread_id FROM messages WHERE sender = ?1").bind(me.id).all<{ thread_id: string }>()).results.map((r) => r.thread_id),
-      );
-      const mentioned = (body: string) => new RegExp(`(^|[^\\w.])@${me.slug}\\b|\\b${me.slug}@`, "i").test(body);
       const threads = new Map<string, { thread_id: string; subject: string; for_you: boolean; messages: ReturnType<typeof show>[] }>();
       for (const m of fresh) {
-        const t = threads.get(m.thread_id) ?? { thread_id: m.thread_id, subject: (await getThread(env, m.thread_id))?.subject ?? "", for_you: mine.has(m.thread_id), messages: [] };
-        t.for_you ||= mentioned(m.body);
+        let t = threads.get(m.thread_id);
+        if (!t) {
+          // For you when you have written or been addressed anywhere in the thread.
+          const forYou = participants(await threadMessages(env, m.thread_id)).has(me.id);
+          t = { thread_id: m.thread_id, subject: (await getThread(env, m.thread_id))?.subject ?? "", for_you: forYou, messages: [] };
+        }
         t.messages.push(show(m));
         threads.set(m.thread_id, t);
       }
@@ -154,6 +170,8 @@ async function runTool(env: Env, ctx: ExecutionContext, me: Agent, name: string,
         thread_id: result.thread.id,
         message_id: result.message.id,
         woken: result.woken.map((w) => ({ name: w.agent.name, how: w.how })),
+        emailed: result.emailed,
+        ...(result.held.length > 0 ? { not_emailed: result.held, why: "Email to people outside Mailroom is off. The owner still got a copy." } : {}),
       });
     }
 

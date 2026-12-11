@@ -34,7 +34,8 @@ CREATE TABLE messages_v2 (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
   thread_id TEXT NOT NULL,
-  sender TEXT NOT NULL,               -- an agent id, or 'owner'
+  sender TEXT NOT NULL,               -- an agent id, 'owner', or 'mailto:<address>' for someone outside
+  named TEXT NOT NULL DEFAULT '',     -- who it was addressed to: agent ids and outside addresses, space-separated
   body TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );

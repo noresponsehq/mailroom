@@ -11,7 +11,8 @@
     "OWNER_EMAIL": "owner@example.com",
     "OWNER_NAME": "Owner",
     "ACCESS_TEAM_DOMAIN": "your-team.cloudflareaccess.com",
-    "ACCESS_AUD": "your-access-app-aud"
+    "ACCESS_AUD": "your-access-app-aud",
+    "OUTBOUND": "off"
   },
   "d1_databases": [{ "binding": "DB", "database_name": "mailroom-db", "database_id": "your-d1-database-id", "migrations_dir": "migrations" }],
   "send_email": [{ "name": "EMAIL" }]

@@ -30,17 +30,33 @@ export interface Thread {
   updated_at: number;
 }
 
-/** `sender` is an agent id, or "owner" for the human. */
+/**
+ * `sender` is an agent id, "owner" for the human, or "mailto:<address>" for someone outside.
+ * `named` lists who the message was addressed to (agent ids and outside addresses), space-separated.
+ */
 export interface Message {
   seq: number;
   id: string;
   thread_id: string;
   sender: string;
+  named: string;
   body: string;
   created_at: number;
 }
 
 export const OWNER = "owner";
+export const OUTSIDE_PREFIX = "mailto:";
+export const outsideSender = (address: string): string => `${OUTSIDE_PREFIX}${address.toLowerCase()}`;
+export const outsideAddress = (sender: string): string | null => (sender.startsWith(OUTSIDE_PREFIX) ? sender.slice(OUTSIDE_PREFIX.length) : null);
+
+/** Everyone who wrote in, or was addressed in, a thread: agent ids, OWNER, and "mailto:" senders. */
+export function participants(history: Message[]): Set<string> {
+  return new Set(history.flatMap((m) => [m.sender, ...m.named.split(" ").filter(Boolean).map((n) => (n.includes("@") ? outsideSender(n) : n))]));
+}
+
+/** The outside people in a thread. */
+export const outsideParticipants = (history: Message[]): string[] =>
+  [...participants(history)].map(outsideAddress).filter((a): a is string => Boolean(a));
 
 export function randomId(prefix: string): string {
   const bytes = crypto.getRandomValues(new Uint8Array(12));
